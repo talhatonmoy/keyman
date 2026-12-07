@@ -457,7 +457,7 @@ final class AppState: ObservableObject {
         }
         runBusy("Saving item...") {
             #if DEBUG
-            if let error = saveFailureForTesting { throw error }
+            if let error = self.saveFailureForTesting { throw error }
             #endif
             try store.upsert(item: item, secret: secret)
             return store.payload

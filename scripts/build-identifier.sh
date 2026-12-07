@@ -29,7 +29,18 @@ source_files() {
   echo "$ROOT_DIR/tsconfig.json"
 }
 
-SOURCE_ID="$(source_files | xargs shasum -a 256 | shasum -a 256 | cut -c 1-12)"
+# sha256sum is the Linux/coreutils name; shasum is the macOS (perl) name.
+# Resolve whichever exists so the same script works on macOS and Windows CI.
+if command -v shasum >/dev/null 2>&1; then
+  SHA256_TOOL="shasum -a 256"
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256_TOOL="sha256sum"
+else
+  echo "error: need shasum or sha256sum on PATH" >&2
+  exit 1
+fi
+
+SOURCE_ID="$(source_files | xargs $SHA256_TOOL | $SHA256_TOOL | cut -c 1-12)"
 BUILD_ID="$CONFIGURATION-$SOURCE_ID-$(date -u +%Y%m%dT%H%M%SZ)"
 
 mkdir -p "$ROOT_DIR/build"
