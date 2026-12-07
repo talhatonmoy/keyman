@@ -470,8 +470,8 @@ final class AppState: ObservableObject {
                 self.statusMessage = "Saved."
                 self.resetAutoLock()
                 completion?(.success(()))
-            } onFailure: { error in
-                completion?(.failure(error))
+            } onFailure: { message in
+                completion?(.failure(NSError(domain: "AppState.Save", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
             }
         } else {
             do {
