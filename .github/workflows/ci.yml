@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # CI gate (tauri-cross-platform-rebuild 6.2): cross-implementation fixture
   # vectors + both native test suites + the DOM privacy sweep run on every
@@ -67,8 +71,8 @@ jobs:
             src-tauri/target/release/bundle/dmg/*.dmg
 
   package-windows:
-    name: Package (Windows MSI/NSIS)
-    needs: gate
+    name: Package (Windows NSIS + MSI)
+    needs: []
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +101,7 @@ jobs:
 
   package-linux:
     name: Package (Linux AppImage + deb)
-    needs: gate
+    needs: []
     strategy:
       matrix:
         runner: [ubuntu-22.04, ubuntu-24.04-arm]

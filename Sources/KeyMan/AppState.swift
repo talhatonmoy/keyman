@@ -57,6 +57,9 @@ final class AppState: ObservableObject {
     private let breachService = BreachService()
 
     // Model testing
+    #if DEBUG
+    var saveFailureForTesting: Error?
+    #endif
     @Published var modelTestStates: [String: ModelTestState] = [:]
     @Published var selectedTestKeyIDs: [UUID: UUID] = [:]
     private let modelTestService = ModelTestService.shared
@@ -435,26 +438,9 @@ final class AppState: ObservableObject {
                     return
                 } // Cancel
                 if response == .alertSecondButtonReturn { // Merge
-                    var merged = existing
-                    merged.kind = item.kind
-                    merged.title = item.title
-                    merged.account = item.account
-                    let submittedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    // Merge only fields supplied by the draft; protected target
-                    // values remain intact when omitted from the form.
-                    if !submittedSecret.isEmpty { merged.secret = submittedSecret }
-                    if !item.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { merged.notes = item.notes }
-                    if !item.tags.isEmpty { merged.tags = item.tags }
-                    if let baseURL = item.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !baseURL.isEmpty { merged.baseURL = baseURL }
-                    if let model = item.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty { merged.model = model }
-                    if !item.models.isEmpty { merged.models = item.models }
-                    if let totp = item.totpSecret?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty { merged.totpSecret = totp }
-                    if item.kind == CredentialKind.apiKey.rawValue, let keys = item.apiKeys, !keys.isEmpty {
-                        merged.apiKeys = keys
-                    }
-                    merged.isFavorite = item.isFavorite || merged.isFavorite
-                    merged.updatedAt = Date()
-                    performSave(item: merged, secret: submittedSecret, completion: completion)
+                    let incoming = CredentialSubmission(item: item, secret: secret)
+                    let merged = CredentialDraft.merge(target: existing, incoming: incoming)
+                    performSave(item: merged.item, secret: merged.secret, completion: completion)
                     return
                 }
                 // Add Anyway falls through
@@ -465,33 +451,24 @@ final class AppState: ObservableObject {
 
     private func performSave(item: CredentialItem, secret: String, completion: ((SaveOutcome) -> Void)? = nil) {
         let store = store
-        let hasBackupFolder = vault.settings.backupFolderPath?.isEmpty == false
-        if hasBackupFolder {
-            runBusy("Saving item and backup...") {
-                try store.upsert(item: item, secret: secret)
-                return store.payload
-            } onSuccess: { payload in
-                if let payload { self.vault = payload }
-                self.editorDraft = nil
-                self.statusMessage = "Saved."
-                self.resetAutoLock()
-                completion?(.success)
-            } onFailure: { message in
-                completion?(.failure(NSError(domain: "AppState.Save", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
-            }
-        } else {
-            do {
-                try store.upsert(item: item, secret: secret)
-                if let payload = store.payload { self.vault = payload }
-                self.editorDraft = nil
-                self.statusMessage = "Saved."
-                self.resetAutoLock()
-                completion?(.success)
-            } catch {
-                let message = self.friendly(error)
-                self.errorMessage = message
-                completion?(.failure(NSError(domain: "AppState.Save", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
-            }
+        let warning = { [weak self] in
+            guard let self, let error = store.lastBackupError else { return "Saved." }
+            return "Saved. Automatic backup failed: \(self.friendly(error))"
+        }
+        runBusy("Saving item...") {
+            #if DEBUG
+            if let error = saveFailureForTesting { throw error }
+            #endif
+            try store.upsert(item: item, secret: secret)
+            return store.payload
+        } onSuccess: { payload in
+            if let payload { self.vault = payload }
+            self.editorDraft = nil
+            self.statusMessage = warning()
+            self.resetAutoLock()
+            completion?(.success)
+        } onFailure: { message in
+            completion?(.failure(NSError(domain: "AppState.Save", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
         }
     }
 

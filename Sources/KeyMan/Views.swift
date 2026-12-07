@@ -1243,7 +1243,6 @@ struct CredentialEditorView: View {
                             .accessibilityIdentifier("credential-name-field")
                             .accessibilityLabel("Name")
                             .accessibilityValue(nameError == nil ? draft.title.wrappedValue : "\(draft.title.wrappedValue). \(nameError!)")
-                            .accessibilityAddTraits(nameError == nil ? [] : .isStaticText)
                             .accessibilityHint(nameError == nil ? "Required" : "Invalid: \(nameError!)")
                             .focused($focusedField, equals: .name)
                         if let nameError {

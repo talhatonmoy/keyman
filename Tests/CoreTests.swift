@@ -952,6 +952,136 @@ func testAPIKeyOperationalBoundariesResolveIDs() throws {
 
 // MARK: - Editor save regression coverage
 
+func testAPIKeyRowEditingAndDeletion() throws {
+    let keyID = UUID()
+    let original = CredentialItem(id: UUID(), kind: CredentialKind.apiKey.rawValue,
+        title: "Existing API", account: "", notes: "Keep notes", tags: ["keep"],
+        baseURL: "https://example.test", models: ["original"],
+        apiKeys: [APIKeyEntry(id: keyID, reference: "Production", secret: "stored-secret")],
+        secret: "stored-secret", secretID: UUID().uuidString,
+        createdAt: Date(), updatedAt: Date(), viewCount: 4, copyCount: 2)
+    var draft = CredentialDraft(kind: CredentialKind.apiKey.rawValue, title: "Edited API",
+        account: "", secret: "", notes: "Keep notes", tags: "keep", baseURL: "   ", model: "",
+        models: [" new ", "", "new"], apiKeyRows: [
+            APIKeyEditorRow(existingID: keyID, reference: "Renamed"),
+            APIKeyEditorRow(reference: "blank new row"),
+            APIKeyEditorRow(replacementSecret: "   ")
+        ], totpSecret: "", totpAlgorithm: .sha1, isFavorite: true, editingItemID: original.id)
+    let edited = try draft.submission(existingItem: original)
+    try expect(edited.item.id == original.id && edited.item.kind == original.kind,
+               "Editor preserves identity and original kind")
+    try expect(edited.item.apiKeys?.count == 1 && edited.item.apiKeys?.first?.secret == "stored-secret",
+               "Blank existing replacements retain only the secret; whitespace new keys are discarded")
+    try expect(edited.item.apiKeys?.first?.reference == "Renamed", "Can rename a retained API key reference")
+    try expect(edited.item.baseURL == nil && edited.item.models == ["new"], "Optional fields normalize")
+    try expect(edited.item.viewCount == 4 && edited.item.copyCount == 2, "Editor retains activity counters")
+    draft.apiKeyRows.removeAll()
+    let cleared = try draft.submission(existingItem: original)
+    try expect(cleared.item.apiKeys == [] && cleared.secret.isEmpty, "Removing every row explicitly clears keys")
+    let (store, support) = try makeSaveTestVault()
+    defer { try? FileManager.default.removeItem(at: support) }
+    var payload = VaultPayload.empty()
+    payload.items = [original]
+    try store.replacePayload(payload)
+    let stored = store.payload!.items[0]
+    try expect(stored.apiKeys?.first?.secret == "stored-secret", "Fixture contains stored key before deletion")
+    try store.upsert(item: cleared.item, secret: cleared.secret)
+    let saved = store.payload!.items[0]
+    try expect(saved.apiKeys == [] && saved.secret == nil && saved.primaryAPIKey == nil,
+               "Explicit empty canonical keys never resurrect legacy secret")
+    do {
+        _ = try store.secret(for: saved)
+        throw TestFailure.failed("Deleted primary key must not be readable after save")
+    } catch VaultStoreError.secretMissing { }
+}
+
+func testEditorValidationAndSecretBytes() throws {
+    var draft = CredentialDraft(kind: CredentialKind.password.rawValue, title: "   ",
+        account: "", secret: " surrounded ", notes: "", tags: "", baseURL: "", model: "",
+        models: [], apiKeyRows: [], totpSecret: "", totpAlgorithm: .sha1, isFavorite: false)
+    do {
+        _ = try draft.submission(existingItem: nil)
+        throw TestFailure.failed("Blank name must be rejected before persistence")
+    } catch CredentialDraftError.nameRequired { }
+    draft.title = "Plain password"
+    let result = try draft.submission(existingItem: nil)
+    try expect(result.secret == " surrounded ", "Meaningful password whitespace is never trimmed")
+    let (store, support) = try makeSaveTestVault()
+    defer { try? FileManager.default.removeItem(at: support) }
+    try store.upsert(item: result.item, secret: result.secret)
+    try expect(store.payload?.items.first?.secret == " surrounded ", "Vault stores exact password bytes")
+}
+
+// MARK: - Editor save regression coverage
+
+func testDuplicateMergePreservesStoredData() throws {
+    let keyID = UUID()
+    let target = CredentialItem(id: UUID(), kind: CredentialKind.apiKey.rawValue,
+        title: "Existing", account: "", notes: "Original note", tags: ["production"],
+        baseURL: "https://original.test", models: ["gpt-4o"],
+        apiKeys: [APIKeyEntry(id: keyID, reference: "Main", secret: "stored-key")],
+        secret: "stored-key", secretID: UUID().uuidString, createdAt: Date(), updatedAt: Date(),
+        totpSecret: "stored-totp", isFavorite: true, viewCount: 3)
+    let draft = CredentialDraft(kind: CredentialKind.apiKey.rawValue, title: "Renamed",
+        account: "", secret: "", notes: "", tags: "", baseURL: "", model: "",
+        models: [""], apiKeyRows: [], totpSecret: "", totpAlgorithm: .sha1,
+        isFavorite: false, editingItemID: nil)
+    let merged = CredentialDraft.merge(target: target, incoming: try draft.submission(existingItem: nil))
+    try expect(merged.item.apiKeys == target.apiKeys && merged.item.primaryAPIKey == "stored-key",
+               "Merge preserves canonical keys and stored primary secret")
+    try expect(merged.item.totpSecret == "stored-totp" && merged.item.tags == ["production"],
+               "Merge retains omitted TOTP and tags")
+    try expect(merged.item.isFavorite && merged.item.viewCount == 3, "Merge retains non-editor metadata")
+    try expect(merged.item.title == "Renamed" && merged.item.id == target.id, "Merge replaces supplied name only")
+}
+
+func testVaultSaveRollbackAndBackupWarning() throws {
+    let (store, support) = try makeSaveTestVault()
+    let item = makeCredential(.password, title: "Disk success")
+    try store.upsert(item: item, secret: "stored-value")
+    let original = store.payload
+    let sibling = support.deletingLastPathComponent()
+    let moved = sibling.appendingPathComponent("moved-\(UUID().uuidString)")
+    try FileManager.default.moveItem(at: support, to: moved)
+    try Data().write(to: support)
+    var edited = item
+    edited.title = "Must not remain in memory"
+    do {
+        try store.upsert(item: edited, secret: "")
+        try FileManager.default.removeItem(at: support)
+        try FileManager.default.moveItem(at: moved, to: support)
+        throw TestFailure.failed("Expected inaccessible vault write to fail")
+    } catch let error as TestFailure {
+        try FileManager.default.removeItem(at: support)
+        try FileManager.default.moveItem(at: moved, to: support)
+        throw error
+    } catch {
+        try expect(store.payload == original, "Failed write restores exactly the previous in-memory vault")
+        try FileManager.default.removeItem(at: support)
+        try FileManager.default.moveItem(at: moved, to: support)
+    }
+    defer { try? FileManager.default.removeItem(at: support) }
+    let blocked = sibling.appendingPathComponent("backup-file", isDirectory: false)
+    try Data().write(to: blocked)
+    var settings = store.payload!.settings
+    settings.backupFolderPath = blocked.path
+    try store.updateSettings(settings)
+    do {
+        try store.upsert(item: edited, secret: "")
+        try expect(store.payload?.items.first?.title == "Must not remain in memory",
+                   "Optional autobackup failure does not fail a committed vault save")
+        try expect(store.lastBackupError != nil, "Automatic backup problem is reported separately")
+        let reopened = VaultStore()
+        _ = try reopened.unlock(masterPassword: "keyman-editor-test")
+        try expect(reopened.payload?.items.first?.title == "Must not remain in memory",
+                   "Committed payload survives encryption and reload")
+    } catch {
+        try? FileManager.default.removeItem(at: blocked)
+        throw error
+    }
+    try FileManager.default.removeItem(at: blocked)
+}
+
 private func makeSaveTestVault() throws -> (VaultStore, URL) {
     let store = VaultStore()
     let isolated = ProcessInfo.processInfo.environment["KEYMAN_APP_SUPPORT"]
@@ -1072,6 +1202,10 @@ enum CoreTestRunner {
             ("rust vault interoperability", testRustVaultInteroperability),
             ("backup interop fixture generation", testGenerateBackupInteropFixture),
             ("rust backup interoperability", testRustBackupInteroperability),
+            ("api key row editing and deletion", testAPIKeyRowEditingAndDeletion),
+            ("editor validation and secret bytes", testEditorValidationAndSecretBytes),
+            ("duplicate merge preserves stored data", testDuplicateMergePreservesStoredData),
+            ("vault save rollback and backup warning", testVaultSaveRollbackAndBackupWarning),
             ("name-only editor persistence", testNameOnlyEditorPersistence),
             ("metadata edit preserves secrets and favorite", testMetadataEditPreservesSecretsAndFavorite),
         ] + appKitOnlyTests()

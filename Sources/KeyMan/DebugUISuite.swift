@@ -25,7 +25,73 @@ final class DebugUISuite {
     }
 
     func run() {
-        after(0.8) { [weak self] in self?.testExpandedDetails() }
+        after(0.8) { [weak self] in
+            guard let self else { return }
+            if ProcessInfo.processInfo.environment["KEYMAN_EDITOR_SUITE"] == "1" {
+                self.testEditorSaveLifecycle()
+            } else {
+                self.testExpandedDetails()
+            }
+        }
+    }
+
+    private func testEditorSaveLifecycle() {
+        guard let appState else { return }
+        appState.beginEditor(for: nil, defaultKind: CredentialKind.apiKey.rawValue)
+        after(0.5) {
+            check(press(label: "Save"), "Save button is actionable even before a name is supplied")
+            after(0.2) {
+                check(windowText().contains("Name is required."), "Blank name exposes a clear inline error")
+                guard let nameField = findElement({ attr($0, kAXIdentifierAttribute) == "credential-name-field" }) else {
+                    check(false, "Name field has stable testing identifier")
+                    finish(); return
+                }
+                check(attr(nameField, kAXFocusedAttribute) == "1", "First invalid field receives native focus")
+                appState.editorDraft?.title = "Native name-only credential"
+                after(0.2) {
+                    check(!windowText().contains("Name is required."), "Editing the name clears its validation error")
+                    appState.saveFailureForTesting = NSError(domain: "EditorSuite", code: 9,
+                        userInfo: [NSLocalizedDescriptionKey: "Injected save failure."])
+                    check(press(label: "Save"), "Valid draft can be submitted")
+                    after(limitForSave()) {
+                        check(windowText().contains("Injected save failure."), "Persistence failure appears in the open editor")
+                        check(appState.editorDraft?.title == "Native name-only credential", "Failed persistence retains draft")
+                        check(!appState.vault.items.contains { $0.title == "Native name-only credential" }, "Injected failure creates no item")
+                        appState.saveFailureForTesting = nil
+                        check(press(label: "Save"), "Same draft can retry after failure")
+                        after(limitForSave()) {
+                            check(appState.vault.items.contains { $0.title == "Native name-only credential" && $0.apiKeys == [] },
+                                  "Name-only API credential saves from native editor")
+                            testNativeAPIDeletion()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func limitForSave() -> TimeInterval { 1.2 }
+
+    private func testNativeAPIDeletion() {
+        guard let appState, let item = appState.vault.items.first(where: { $0.title == "OpenAI" }) else {
+            check(false, "API deletion fixture exists"); finish(); return
+        }
+        let firstKeyID = item.apiKeys?.first?.id
+        appState.beginEditor(for: item, defaultKind: item.kind)
+        after(0.5) {
+            check(press(label: "Remove key"), "Only stored API row can be removed")
+            check(press(label: "Remove key"), "Second stored API row can be removed")
+            check(appState.editorDraft?.apiKeyRows.isEmpty == true, "Native remove actions leave canonical empty draft")
+            check(press(label: "Save"), "Explicit empty-key draft submits")
+            after(limitForSave()) {
+                let saved = appState.vault.items.first(where: { $0.id == item.id })
+                check(saved?.apiKeys == [] && saved?.secret == nil, "Native deletion of every API key persists")
+                check(saved?.viewCount == item.viewCount && saved?.copyCount == item.copyCount,
+                      "Native save does not reset activity counters")
+                _ = firstKeyID
+                finish()
+            }
+        }
     }
 
     private func after(_ seconds: TimeInterval, block: @escaping @MainActor () -> Void) {

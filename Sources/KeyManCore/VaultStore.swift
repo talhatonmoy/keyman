@@ -38,6 +38,7 @@ public final class VaultStore {
     /// most recent unlock (items whose Keychain entry was unreadable, e.g. due
     /// to a signature-bound ACL after an app rebuild). Zero when not set.
     public var lastMigrationLossCount: Int = 0
+    public private(set) var lastBackupError: Error?
     private let currentPID = ProcessInfo.processInfo.processIdentifier
 
     public init(keychain: KeychainService = .shared) {
@@ -221,9 +222,25 @@ public final class VaultStore {
         self.payload = payload
     }
 
+    private func commit(_ newPayload: VaultPayload) throws {
+        let previous = payload
+        do {
+            payload = newPayload
+            try save()
+        } catch {
+            payload = previous
+            throw error
+        }
+    }
+
+    private func backupAfterCommit() {
+        lastBackupError = nil
+        do { try autoBackupIfEnabled() }
+        catch { lastBackupError = error }
+    }
+
     public func replacePayload(_ newPayload: VaultPayload) throws {
-        payload = newPayload
-        try save()
+        try commit(newPayload)
     }
 
     public func upsert(item: CredentialItem, secret: String) throws {
@@ -266,7 +283,9 @@ public final class VaultStore {
                 } else {
                     updated.apiKeys = existing.apiKeys
                 }
-                updated.secret = updated.apiKeys?.first(where: { !$0.secret.isEmpty })?.secret ?? effectivePrimary
+                updated.secret = item.apiKeys != nil
+                    ? updated.apiKeys?.first(where: { !$0.secret.isEmpty })?.secret
+                    : effectivePrimary
             } else {
                 updated.secret = effectivePrimary
             }
@@ -294,9 +313,8 @@ public final class VaultStore {
             if inserted.totpSecret?.isEmpty == true { inserted.totpSecret = nil }
             payload.items.insert(inserted, at: 0)
         }
-        self.payload = payload
-        try save()
-        try autoBackupIfEnabled()
+        try commit(payload)
+        backupAfterCommit()
     }
 
     /// Updates only favorite metadata, avoiding any secret-bearing write.
@@ -306,24 +324,21 @@ public final class VaultStore {
         }
         payload.items[index].isFavorite = isFavorite
         payload.items[index].updatedAt = Date()
-        self.payload = payload
-        try save()
-        try autoBackupIfEnabled()
+        try commit(payload)
+        backupAfterCommit()
     }
 
     public func delete(item: CredentialItem) throws {
         guard var payload else { throw VaultStoreError.noActiveVault }
         payload.items.removeAll { $0.id == item.id }
-        self.payload = payload
-        try save()
-        try autoBackupIfEnabled()
+        try commit(payload)
+        backupAfterCommit()
     }
 
     public func updateSettings(_ settings: VaultSettings) throws {
         guard var payload else { throw VaultStoreError.noActiveVault }
         payload.settings = settings
-        self.payload = payload
-        try save()
+        try commit(payload)
     }
 
     public func secret(for item: CredentialItem) throws -> String {
@@ -384,9 +399,8 @@ public final class VaultStore {
             }
         }
         payload.items[index] = updated
-        self.payload = payload
-        try save()
-        try autoBackupIfEnabled()
+        try commit(payload)
+        backupAfterCommit()
     }
 
     public func exportBackup(to url: URL) throws {

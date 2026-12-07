@@ -3,6 +3,11 @@ import Foundation
 public struct CredentialSubmission {
     public let item: CredentialItem
     public let secret: String
+
+    public init(item: CredentialItem, secret: String) {
+        self.item = item
+        self.secret = secret
+    }
 }
 
 public enum CredentialDraftError: LocalizedError, Equatable {
@@ -46,8 +51,8 @@ extension CredentialDraft {
     }
 
     public func submission(existingItem: CredentialItem?, now: Date = Date()) throws -> CredentialSubmission {
-        let kind = existingItem?.kind ?? kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        let kind = kind.isEmpty ? CredentialKind.apiKey.rawValue : kind
+        let selectedKind = existingItem?.kind ?? kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = selectedKind.isEmpty ? CredentialKind.apiKey.rawValue : selectedKind
         let isAPI = kind == CredentialKind.apiKey.rawValue
         let isNote = kind == CredentialKind.note.rawValue
         let keys = isAPI ? resolvedAPIKeys(existingItem: existingItem) : nil
