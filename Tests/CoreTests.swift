@@ -971,8 +971,7 @@ func testNameOnlyEditorPersistence() throws {
     let (store, support) = try makeSaveTestVault()
     defer { try? FileManager.default.removeItem(at: support) }
     for kind in [CredentialKind.apiKey, .password, .note] {
-        var item = makeCredential(kind, title: "Name only \(kind.rawValue)")
-        item.title = item.title
+        let item = makeCredential(kind, title: "Name only \(kind.rawValue)")
         try store.upsert(item: item, secret: "")
         guard let saved = store.payload?.items.first(where: { $0.id == item.id }) else {
             throw TestFailure.failed("Created \(kind.rawValue) must be stored")

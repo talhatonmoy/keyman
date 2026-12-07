@@ -5,6 +5,12 @@ import KeyManCore
 import ServiceManagement
 import SwiftUI
 
+enum SaveOutcome {
+    case success
+    case cancelled
+    case failure(Error)
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var isUnlocked = false
@@ -400,7 +406,7 @@ final class AppState: ObservableObject {
 
     /// Persists an editor draft and reports the outcome on the main actor.
     /// The completion is intentionally optional to preserve existing callers.
-    func save(item: CredentialItem, secret: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+    func save(item: CredentialItem, secret: String, completion: ((SaveOutcome) -> Void)? = nil) {
         guard !isWorking else {
             let message = "A save is already in progress."
             errorMessage = message
@@ -425,7 +431,7 @@ final class AppState: ObservableObject {
                 alert.addButton(withTitle: "Cancel")
                 let response = alert.runModal()
                 if response == .alertThirdButtonReturn {
-                    completion?(.failure(NSError(domain: "AppState.Save", code: 2, userInfo: [NSLocalizedDescriptionKey: "Save cancelled."])))
+                    completion?(.cancelled)
                     return
                 } // Cancel
                 if response == .alertSecondButtonReturn { // Merge
@@ -457,7 +463,7 @@ final class AppState: ObservableObject {
         performSave(item: item, secret: secret, completion: completion)
     }
 
-    private func performSave(item: CredentialItem, secret: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+    private func performSave(item: CredentialItem, secret: String, completion: ((SaveOutcome) -> Void)? = nil) {
         let store = store
         let hasBackupFolder = vault.settings.backupFolderPath?.isEmpty == false
         if hasBackupFolder {
@@ -469,7 +475,7 @@ final class AppState: ObservableObject {
                 self.editorDraft = nil
                 self.statusMessage = "Saved."
                 self.resetAutoLock()
-                completion?(.success(()))
+                completion?(.success)
             } onFailure: { message in
                 completion?(.failure(NSError(domain: "AppState.Save", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
             }
@@ -480,7 +486,7 @@ final class AppState: ObservableObject {
                 self.editorDraft = nil
                 self.statusMessage = "Saved."
                 self.resetAutoLock()
-                completion?(.success(()))
+                completion?(.success)
             } catch {
                 let message = self.friendly(error)
                 self.errorMessage = message

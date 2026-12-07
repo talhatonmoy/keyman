@@ -237,10 +237,9 @@ public final class VaultStore {
 
             // Empty values from an editor draft mean “leave unchanged”. Never
             // turn an omitted secret into a blank persisted value.
-            let submittedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             let incomingPrimary = item.kind == CredentialKind.apiKey.rawValue
                 ? item.apiKeys?.first(where: { !$0.secret.isEmpty })?.secret
-                : (submittedSecret.isEmpty ? nil : submittedSecret)
+                : secret.isEmpty ? nil : secret
             let oldPrimary = existing.primaryAPIKey
             let effectivePrimary = incomingPrimary ?? oldPrimary
 
@@ -257,8 +256,9 @@ public final class VaultStore {
                     // Existing rows with an empty replacement retain their key;
                     // blank new rows are discarded.
                     let mergedKeys = submittedKeys.compactMap { row -> APIKeyEntry? in
-                        guard !row.secret.isEmpty else {
-                            return oldKeys.first(where: { $0.id == row.id })
+                        guard row.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+                            guard let stored = oldKeys.first(where: { $0.id == row.id }) else { return nil }
+                            return APIKeyEntry(id: stored.id, reference: row.reference, secret: stored.secret)
                         }
                         return row
                     }
@@ -282,15 +282,13 @@ public final class VaultStore {
             inserted.updatedAt = now
             if item.kind == CredentialKind.apiKey.rawValue {
                 if let submittedKeys = item.apiKeys {
-                    inserted.apiKeys = submittedKeys.filter { !$0.secret.isEmpty }
+                    inserted.apiKeys = submittedKeys.filter { !$0.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                     inserted.secret = inserted.apiKeys?.first?.secret
                 } else {
-                    let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    inserted.secret = trimmed.isEmpty ? nil : trimmed
+                    inserted.secret = secret.isEmpty ? nil : secret
                 }
             } else {
-                let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                inserted.secret = trimmed.isEmpty ? nil : trimmed
+                inserted.secret = secret.isEmpty ? nil : secret
             }
             inserted.totpSecret = inserted.totpSecret?.trimmingCharacters(in: .whitespacesAndNewlines)
             if inserted.totpSecret?.isEmpty == true { inserted.totpSecret = nil }
@@ -331,8 +329,10 @@ public final class VaultStore {
     public func secret(for item: CredentialItem) throws -> String {
         guard let payload else { throw VaultStoreError.noActiveVault }
         // API-key credentials read their first stored key for legacy fallback.
-        if item.kind == CredentialKind.apiKey.rawValue, let keys = payload.items.first(where: { $0.id == item.id })?.apiKeys,
-           let first = keys.first(where: { !$0.secret.isEmpty }) {
+        if item.kind == CredentialKind.apiKey.rawValue, let keys = payload.items.first(where: { $0.id == item.id })?.apiKeys {
+            guard let first = keys.first(where: { !$0.secret.isEmpty }), !first.secret.isEmpty else {
+                throw VaultStoreError.secretMissing
+            }
             return first.secret
         }
         if let secret = payload.items.first(where: { $0.id == item.id })?.secret, !secret.isEmpty {
@@ -460,6 +460,8 @@ public final class VaultStore {
         var lostCount = 0
         for index in vault.items.indices {
             guard vault.items[index].secret == nil else { continue }
+            if vault.items[index].kind == CredentialKind.apiKey.rawValue,
+               vault.items[index].apiKeys != nil { continue }
             let account = vault.items[index].secretID
             do {
                 let value = try keychain.read(account: account)

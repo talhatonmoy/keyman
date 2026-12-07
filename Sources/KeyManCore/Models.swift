@@ -290,8 +290,8 @@ public struct CredentialItem: Identifiable, Codable, Equatable {
     /// First stored key value, for quick-copy and legacy single-secret fallback.
     public var primaryAPIKey: String? {
         guard kind == CredentialKind.apiKey.rawValue else { return secret }
-        if let keys = apiKeys, let first = keys.first(where: { !$0.secret.isEmpty }) {
-            return first.secret
+        if let keys = apiKeys {
+            return keys.first(where: { !$0.secret.isEmpty })?.secret
         }
         return secret
     }
@@ -494,7 +494,7 @@ public struct APIKeyEditorRow: Equatable, Identifiable {
     public var isNew: Bool { existingID == nil }
 }
 
-public struct CredentialDraft {
+public struct CredentialDraft: Equatable {
     public var kind: String
     public var title: String
     public var account: String

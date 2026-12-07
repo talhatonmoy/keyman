@@ -1190,6 +1190,7 @@ struct CredentialEditorView: View {
     @State private var showSecret = false
     @State private var nameError: String?
     @State private var saveError: String?
+    @State private var isSaving = false
     @FocusState private var focusedField: CredentialEditorField?
 
     private var draftBinding: Binding<CredentialDraft> {
@@ -1218,7 +1219,8 @@ struct CredentialEditorView: View {
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(KeyManTheme.text(cs))
                     Spacer()
-                    IconButton(icon: "xmark", help: "Close") { dismiss() }
+        IconButton(icon: "xmark", help: "Close") { dismiss() }
+                    .disabled(isSaving)
                 }
 
                 VStack(alignment: .leading, spacing: KM.md) {
@@ -1354,10 +1356,11 @@ struct CredentialEditorView: View {
                     Button("Cancel") { dismiss() }
                         .buttonStyle(.plain)
                         .foregroundStyle(KeyManTheme.muted(cs))
+                        .disabled(isSaving)
                     Spacer()
-                    Button("Save") { submit(draft) }
+                    Button(isSaving ? "Saving…" : "Save") { submit(draft) }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(app.isWorking)
+                        .disabled(isSaving || app.isWorking)
                         .buttonStyle(PrimaryButtonStyle())
                 }
             }
@@ -1367,7 +1370,8 @@ struct CredentialEditorView: View {
         .frame(minHeight: 400, maxHeight: 700)
         .background(KeyManTheme.background(cs))
         .preferredColorScheme(themeManager.mode == .system ? nil : themeManager.effective)
-        .disabled(app.isWorking)
+        .onChange(of: draftBinding.wrappedValue) { _ in saveError = nil }
+        .onChange(of: draftBinding.title.wrappedValue) { _ in nameError = nil }
     }
 
     private func isAPI(_ draft: Binding<CredentialDraft>) -> Bool {
@@ -1411,17 +1415,12 @@ struct CredentialEditorView: View {
                         }
                     }
                     IconButton(icon: "minus.circle", help: "Remove key") {
-                        if draft.apiKeyRows.wrappedValue.count > 1 {
-                            draft.apiKeyRows.wrappedValue.removeAll { $0.id == row.id }
-                        } else {
-                            if let idx = draft.apiKeyRows.wrappedValue.firstIndex(where: { $0.id == row.id }) {
-                                draft.apiKeyRows.wrappedValue[idx] = APIKeyEditorRow()
-                            }
-                        }
+                        draft.apiKeyRows.wrappedValue.removeAll { $0.id == row.id }
                     }
                     .disabled(draft.apiKeyRows.wrappedValue.count == 1
-                              && !draft.apiKeyRows.wrappedValue[0].isNew
-                              && draft.apiKeyRows.wrappedValue[0].replacementSecret.isEmpty == false)
+                              && draft.apiKeyRows.wrappedValue[0].isNew
+                              && draft.apiKeyRows.wrappedValue[0].replacementSecret.isEmpty
+                              && draft.apiKeyRows.wrappedValue[0].reference.isEmpty)
                 }
             }
         }
@@ -1454,108 +1453,26 @@ struct CredentialEditorView: View {
     }
 
     private func submit(_ draft: Binding<CredentialDraft>) {
+        guard !isSaving, !app.isWorking else { return }
         nameError = nil
         saveError = nil
-        let trimmedName = draft.wrappedValue.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else {
-            nameError = "Name is required."
+        guard let submission = try? draft.wrappedValue.submission(existingItem: app.editingItem) else {
+            nameError = CredentialDraftError.nameRequired.errorDescription
             focusedField = .name
             return
         }
-        draft.wrappedValue.title = trimmedName
-        save()
-    }
-
-    private func save() {
-        guard let draft = app.editorDraft else { return }
-        let now = Date()
-        let editingItem = app.editingItem
-        let existingSecretID = editingItem?.secretID ?? UUID().uuidString
-        let persistedKind = editingItem?.kind ?? (draft.kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? CredentialKind.apiKey.rawValue : draft.kind.trimmingCharacters(in: .whitespacesAndNewlines))
-        let isNote = persistedKind == CredentialKind.note.rawValue
-        let isAPI = persistedKind == CredentialKind.apiKey.rawValue
-
-        // Resolve canonical API-key entries from editor rows.
-        var apiKeys: [APIKeyEntry] = []
-        if isAPI {
-            let existing = editingItem?.apiKeys ?? editingItem?.normalizedAPIKeys() ?? []
-            for row in draft.apiKeyRows {
-                let reference = APIKeyEntry.normalizedReference(row.reference)
-                if let existingID = row.existingID,
-                   let current = existing.first(where: { $0.id == existingID }) {
-                    let secret = row.replacementSecret.isEmpty ? current.secret : row.replacementSecret
-                    apiKeys.append(APIKeyEntry(id: existingID, reference: reference, secret: secret))
-                } else if !row.replacementSecret.isEmpty {
-                    apiKeys.append(APIKeyEntry(reference: reference, secret: row.replacementSecret))
-                }
-            }
-            if apiKeys.isEmpty, let editingItem {
-                // Metadata-only edit with no rows resolved: keep stored keys.
-                apiKeys = editingItem.apiKeys ?? editingItem.normalizedAPIKeys() ?? []
-            }
-        }
-
-        // Non-API secret handling (unchanged legacy path).
-        let finalSecret: String
-        if isNote {
-            finalSecret = ""
-        } else if isAPI {
-            finalSecret = apiKeys.first(where: { !$0.secret.isEmpty })?.secret ?? ""
-        } else if draft.secret.isEmpty, let editingItem {
-            finalSecret = app.revealSecret(for: editingItem) ?? ""
-        } else {
-            finalSecret = draft.secret
-        }
-
-        let tags: [String] = draft.tags
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let totpSecret = draft.totpSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalTotpSecret = totpSecret.isEmpty ? nil : totpSecret
-
-        let newItem = CredentialItem(
-            id: editingItem?.id ?? UUID(),
-            kind: persistedKind,
-            title: draft.title.trimmingCharacters(in: .whitespacesAndNewlines),
-            account: isAPI || isNote ? "" : draft.account.trimmingCharacters(in: .whitespacesAndNewlines),
-            notes: draft.notes,
-            tags: tags,
-            baseURL: isNote ? nil : optionalField(draft.baseURL),
-            model: isAPI ? normalizedModels(draft.models).first : nil,
-            models: isAPI ? normalizedModels(draft.models) : [],
-            apiKeys: isAPI ? apiKeys : nil,
-            secretID: existingSecretID,
-            createdAt: editingItem?.createdAt ?? now,
-            updatedAt: now,
-            totpSecret: finalTotpSecret,
-            totpAlgorithm: draft.totpAlgorithm,
-            isFavorite: draft.isFavorite
-        )
-        app.save(item: newItem, secret: finalSecret) { result in
+        isSaving = true
+        app.save(item: submission.item, secret: submission.secret) { result in
+            isSaving = false
             switch result {
             case .success:
                 dismiss()
             case .failure(let error):
                 saveError = error.localizedDescription
+            case .cancelled:
+                break
             }
         }
-    }
-
-    private func optionalField(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func normalizedModels(_ values: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for value in values {
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
-            result.append(trimmed)
-        }
-        return result
     }
 }
 

@@ -20,3 +20,4 @@ build/
 # OS / editor junk
 .DS_Store
 *.log
+.tmp-*
