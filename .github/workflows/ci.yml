@@ -14,7 +14,7 @@ jobs:
   # vectors, so divergence cannot pass).
   gate:
     name: Fixture-vector gate (Rust + Swift)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -41,7 +41,7 @@ jobs:
   package-macos:
     name: Package (macOS .app + dmg)
     needs: gate
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

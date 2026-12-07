@@ -950,6 +950,71 @@ func testAPIKeyOperationalBoundariesResolveIDs() throws {
     try expect(rejectedInvalidIdentity, "An invalid key ID must not resolve some other credential/key value.")
 }
 
+// MARK: - Editor save regression coverage
+
+private func makeSaveTestVault() throws -> (VaultStore, URL) {
+    let store = VaultStore()
+    let isolated = ProcessInfo.processInfo.environment["KEYMAN_APP_SUPPORT"]
+    try expect(isolated?.isEmpty == false && store.appSupportDirectory.path.contains("keyman-tests"),
+               "Vault tests MUST use an isolated KEYMAN_APP_SUPPORT directory")
+    _ = try store.create(masterPassword: "keyman-editor-test")
+    return (store, store.appSupportDirectory)
+}
+
+private func makeCredential(_ kind: CredentialKind, title: String) -> CredentialItem {
+    CredentialItem(id: UUID(), kind: kind.rawValue, title: title, account: "", notes: "",
+                   apiKeys: kind == .apiKey ? [] : nil,
+                   secretID: UUID().uuidString, createdAt: Date(), updatedAt: Date())
+}
+
+func testNameOnlyEditorPersistence() throws {
+    let (store, support) = try makeSaveTestVault()
+    defer { try? FileManager.default.removeItem(at: support) }
+    for kind in [CredentialKind.apiKey, .password, .note] {
+        var item = makeCredential(kind, title: "Name only \(kind.rawValue)")
+        item.title = item.title
+        try store.upsert(item: item, secret: "")
+        guard let saved = store.payload?.items.first(where: { $0.id == item.id }) else {
+            throw TestFailure.failed("Created \(kind.rawValue) must be stored")
+        }
+        try expect(saved.kind == kind.rawValue, "Created item preserves its selected kind")
+        try expect(saved.secret == nil, "\(kind.rawValue) must not store a blank secret")
+        if kind == .apiKey {
+            try expect(saved.apiKeys == [], "Name-only API credentials preserve explicit zero keys")
+        }
+        do {
+            _ = try store.secret(for: saved)
+            throw TestFailure.failed("Empty-secret copy must report absence")
+        } catch VaultStoreError.secretMissing { }
+    }
+}
+
+func testMetadataEditPreservesSecretsAndFavorite() throws {
+    let (store, support) = try makeSaveTestVault()
+    defer { try? FileManager.default.removeItem(at: support) }
+    let keyID = UUID()
+    var item = makeCredential(.apiKey, title: "Preserve API")
+    item.apiKeys = [APIKeyEntry(id: keyID, reference: "Production", secret: "fixture-key")]
+    item.totpSecret = "fixture-totp"
+    item.tags = ["fixture"]
+    item.isFavorite = true
+    try store.upsert(item: item, secret: item.primaryAPIKey ?? "")
+    var edited = store.payload!.items[0]
+    edited.title = "Renamed API"
+    edited.tags = []
+    edited.totpSecret = nil
+    edited.isFavorite = false
+    try store.upsert(item: edited, secret: "")
+    let preserved = store.payload!.items[0]
+    try expect(preserved.primaryAPIKey == "fixture-key", "Metadata edit retains API secret")
+    try expect(preserved.totpSecret == "fixture-totp", "Metadata edit retains TOTP")
+    try expect(preserved.tags == ["fixture"], "Metadata edit retains tags")
+    try expect(preserved.isFavorite, "Metadata edit retains favorite")
+    try store.updateFavorite(itemID: item.id, isFavorite: false)
+    try expect(store.payload!.items[0].isFavorite == false, "Favorite can be explicitly disabled")
+    try expect(store.payload!.items[0].primaryAPIKey == "fixture-key", "Favorite-only update retains secret")
+}
+
 @main
 enum CoreTestRunner {
     static func main() throws {
@@ -1008,6 +1073,8 @@ enum CoreTestRunner {
             ("rust vault interoperability", testRustVaultInteroperability),
             ("backup interop fixture generation", testGenerateBackupInteropFixture),
             ("rust backup interoperability", testRustBackupInteroperability),
+            ("name-only editor persistence", testNameOnlyEditorPersistence),
+            ("metadata edit preserves secrets and favorite", testMetadataEditPreservesSecretsAndFavorite),
         ] + appKitOnlyTests()
 
         for (name, test) in tests {
