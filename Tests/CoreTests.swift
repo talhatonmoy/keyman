@@ -1082,6 +1082,49 @@ func testVaultSaveRollbackAndBackupWarning() throws {
     try FileManager.default.removeItem(at: blocked)
 }
 
+func testAPIKeyUpdateAndBackupRotationPreserveData() throws {
+    let (store, support) = try makeSaveTestVault()
+    defer { try? FileManager.default.removeItem(at: support) }
+    let item = makeCredential(.apiKey, title: "Version 1")
+    let keyID = UUID()
+    var stored = item
+    stored.apiKeys = [APIKeyEntry(id: keyID, secret: "old-key")]
+    stored.secret = "old-key"
+    stored.viewCount = 8
+    stored.secretHistory = [SecretEntry(secret: "previous-password", changedAt: Date())]
+    try store.upsert(item: stored, secret: stored.primaryAPIKey ?? "")
+    var second = stored
+    second.title = "Version 2"
+    try store.upsert(item: second, secret: second.primaryAPIKey ?? "")
+    var third = second
+    third.title = "Version 3"
+    try store.upsert(item: third, secret: third.primaryAPIKey ?? "")
+    let backupURL = store.vaultURL.appendingPathExtension("bak")
+    let olderURL = store.vaultURL.appendingPathExtension("bak.1")
+    let oldestURL = store.vaultURL.appendingPathExtension("bak.2")
+    for url in [backupURL, olderURL, oldestURL] {
+        try expect(FileManager.default.fileExists(atPath: url.path), "Backup rotation fills \(url.lastPathComponent)")
+    }
+    let readVault = { (url: URL) throws -> VaultPayload in
+        let data = try CryptoBox.decrypt(try Data(contentsOf: url), password: "keyman-editor-test")
+        return try JSONDecoder.keyMan.decode(VaultPayload.self, from: data)
+    }
+    let latestBackupTitle = try readVault(backupURL).items[0].title
+    let olderBackupTitle = try readVault(olderURL).items[0].title
+    try expect(latestBackupTitle == "Version 2", "Latest backup contains the previous version")
+    try expect(olderBackupTitle == "Version 1", "Older backup advances instead of remaining stale")
+    var stale = third
+    stale.title = "Untrusted caller title"
+    stale.id = item.id
+    stale.apiKeys = nil
+    try store.upsertAPIKeys(item: stale, keys: [APIKeyEntry(id: keyID, secret: "new-key")])
+    let updated = store.payload!.items[0]
+    try expect(updated.title == "Version 3" && updated.id == item.id, "API update cannot replace identity or metadata")
+    try expect(updated.viewCount == 8, "API update retains activity counts")
+    try expect(updated.secretHistory.contains { $0.secret == "old-key" }, "API update archives changed primary secret")
+    try expect(updated.secretHistory.contains { $0.secret == "previous-password" }, "API update retains earlier history")
+}
+
 private func makeSaveTestVault() throws -> (VaultStore, URL) {
     let store = VaultStore()
     let isolated = ProcessInfo.processInfo.environment["KEYMAN_APP_SUPPORT"]
@@ -1206,6 +1249,7 @@ enum CoreTestRunner {
             ("editor validation and secret bytes", testEditorValidationAndSecretBytes),
             ("duplicate merge preserves stored data", testDuplicateMergePreservesStoredData),
             ("vault save rollback and backup warning", testVaultSaveRollbackAndBackupWarning),
+            ("api update and backup rotation preserve data", testAPIKeyUpdateAndBackupRotationPreserveData),
             ("name-only editor persistence", testNameOnlyEditorPersistence),
             ("metadata edit preserves secrets and favorite", testMetadataEditPreservesSecretsAndFavorite),
         ] + appKitOnlyTests()

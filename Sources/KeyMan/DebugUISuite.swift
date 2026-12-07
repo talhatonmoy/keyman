@@ -38,31 +38,36 @@ final class DebugUISuite {
     private func testEditorSaveLifecycle() {
         guard let appState else { return }
         appState.beginEditor(for: nil, defaultKind: CredentialKind.apiKey.rawValue)
-        after(0.5) {
-            check(press(label: "Save"), "Save button is actionable even before a name is supplied")
-            after(0.2) {
-                check(windowText().contains("Name is required."), "Blank name exposes a clear inline error")
-                guard let nameField = findElement({ attr($0, kAXIdentifierAttribute) == "credential-name-field" }) else {
-                    check(false, "Name field has stable testing identifier")
-                    finish(); return
+        after(0.5) { [weak self] in
+            guard let self else { return }
+            self.check(self.press(label: "Save"), "Save button is actionable even before a name is supplied")
+            self.after(0.2) { [weak self] in
+                guard let self else { return }
+                self.check(self.windowText().contains("Name is required."), "Blank name exposes a clear inline error")
+                guard let nameField = self.findElement({ self.attr($0, kAXIdentifierAttribute) == "credential-name-field" }) else {
+                    self.check(false, "Name field has stable testing identifier")
+                    self.finish(); return
                 }
-                check(attr(nameField, kAXFocusedAttribute) == "1", "First invalid field receives native focus")
+                self.check(self.attr(nameField, kAXFocusedAttribute) == "1", "First invalid field receives native focus")
                 appState.editorDraft?.title = "Native name-only credential"
-                after(0.2) {
-                    check(!windowText().contains("Name is required."), "Editing the name clears its validation error")
+                self.after(0.2) { [weak self] in
+                    guard let self else { return }
+                    self.check(!self.windowText().contains("Name is required."), "Editing the name clears its validation error")
                     appState.saveFailureForTesting = NSError(domain: "EditorSuite", code: 9,
                         userInfo: [NSLocalizedDescriptionKey: "Injected save failure."])
-                    check(press(label: "Save"), "Valid draft can be submitted")
-                    after(limitForSave()) {
-                        check(windowText().contains("Injected save failure."), "Persistence failure appears in the open editor")
-                        check(appState.editorDraft?.title == "Native name-only credential", "Failed persistence retains draft")
-                        check(!appState.vault.items.contains { $0.title == "Native name-only credential" }, "Injected failure creates no item")
+                    self.check(self.press(label: "Save"), "Valid draft can be submitted")
+                    self.after(self.limitForSave()) { [weak self] in
+                        guard let self else { return }
+                        self.check(self.windowText().contains("Injected save failure."), "Persistence failure appears in the open editor")
+                        self.check(appState.editorDraft?.title == "Native name-only credential", "Failed persistence retains draft")
+                        self.check(!appState.vault.items.contains { $0.title == "Native name-only credential" }, "Injected failure creates no item")
                         appState.saveFailureForTesting = nil
-                        check(press(label: "Save"), "Same draft can retry after failure")
-                        after(limitForSave()) {
-                            check(appState.vault.items.contains { $0.title == "Native name-only credential" && $0.apiKeys == [] },
+                        self.check(self.press(label: "Save"), "Same draft can retry after failure")
+                        self.after(self.limitForSave()) { [weak self] in
+                            guard let self else { return }
+                            self.check(appState.vault.items.contains { $0.title == "Native name-only credential" && $0.apiKeys == [] },
                                   "Name-only API credential saves from native editor")
-                            testNativeAPIDeletion()
+                            self.testNativeAPIDeletion()
                         }
                     }
                 }
@@ -76,22 +81,58 @@ final class DebugUISuite {
         guard let appState, let item = appState.vault.items.first(where: { $0.title == "OpenAI" }) else {
             check(false, "API deletion fixture exists"); finish(); return
         }
-        let firstKeyID = item.apiKeys?.first?.id
         appState.beginEditor(for: item, defaultKind: item.kind)
-        after(0.5) {
-            check(press(label: "Remove key"), "Only stored API row can be removed")
-            check(press(label: "Remove key"), "Second stored API row can be removed")
-            check(appState.editorDraft?.apiKeyRows.isEmpty == true, "Native remove actions leave canonical empty draft")
-            check(press(label: "Save"), "Explicit empty-key draft submits")
-            after(limitForSave()) {
+        after(0.5) { [weak self] in
+            guard let self else { return }
+            self.check(self.press(label: "Remove key"), "Only stored API row can be removed")
+            self.check(self.press(label: "Remove key"), "Second stored API row can be removed")
+            self.check(appState.editorDraft?.apiKeyRows.isEmpty == true, "Native remove actions leave canonical empty draft")
+            self.check(self.press(label: "Save"), "Explicit empty-key draft submits")
+            self.after(self.limitForSave()) { [weak self] in
+                guard let self else { return }
                 let saved = appState.vault.items.first(where: { $0.id == item.id })
-                check(saved?.apiKeys == [] && saved?.secret == nil, "Native deletion of every API key persists")
-                check(saved?.viewCount == item.viewCount && saved?.copyCount == item.copyCount,
+                self.check(saved?.apiKeys == [] && saved?.secret == nil, "Native deletion of every API key persists")
+                self.check(saved?.viewCount == item.viewCount && saved?.copyCount == item.copyCount,
                       "Native save does not reset activity counters")
-                _ = firstKeyID
-                finish()
+                self.testSaveCoordinatorOutcomes()
             }
         }
+    }
+
+    private func testSaveCoordinatorOutcomes() {
+        guard let appState, let existing = appState.vault.items.first(where: { $0.title == "OpenAI" }) else { return }
+        appState.beginEditor(for: nil, defaultKind: CredentialKind.apiKey.rawValue)
+        appState.duplicateResolutionForTesting = .cancel
+        var duplicate = existing
+        duplicate.id = UUID()
+        var outcome: SaveOutcome?
+        appState.save(item: duplicate, secret: "") { outcome = $0 }
+        if case .cancelled = outcome {
+            check(true, "Duplicate cancellation has a distinct non-error outcome")
+        } else {
+            check(false, "Duplicate cancellation has a distinct non-error outcome")
+        }
+        check(appState.editorDraft != nil && appState.errorMessage == nil,
+              "Cancellation keeps draft and displays no misleading error")
+        appState.duplicateResolutionForTesting = nil
+        let existingCount = appState.vault.items.count
+        appState.isWorking = true
+        outcome = nil
+        let candidate = CredentialItem(id: UUID(), kind: CredentialKind.password.rawValue,
+            title: "Concurrent save must not create this item", account: "", notes: "",
+            secretID: UUID().uuidString, createdAt: Date(), updatedAt: Date())
+        appState.save(item: candidate, secret: "") { outcome = $0 }
+        if case .failure = outcome {
+            check(true, "Repeated save during a busy operation reports failure before persistence")
+        } else {
+            check(false, "Repeated save during a busy operation reports failure before persistence")
+        }
+        check(appState.editorDraft != nil && appState.vault.items.count == existingCount,
+              "Busy rejection preserves draft and does not create an item")
+        appState.isWorking = false
+        appState.errorMessage = nil
+        appState.showingEditor = false
+        finish()
     }
 
     private func after(_ seconds: TimeInterval, block: @escaping @MainActor () -> Void) {

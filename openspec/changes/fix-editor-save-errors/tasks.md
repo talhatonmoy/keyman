@@ -25,10 +25,10 @@
 ## 5. End-to-end defect verification
 
 - [x] 5.1 Add isolated-vault regression tests for name-only password, note, and API-key creation and empty-secret preservation; fix the persistence path and confirm the tests pass.
-- [ ] 5.2 Verify API-key blank-row filtering, replacement, and explicit deletion through editor submission and `VaultStore`; fix remaining breakage and add passing coverage.
-- [ ] 5.3 Extract editor submission into a deterministic, testable path that preserves credential kind, normalizes optional values, and retains stored metadata without revealing secrets; add passing regression tests.
-- [ ] 5.4 Verify duplicate merge, favorite updates, editor validation, save failures, cancellation, and repeated submissions; fix their behavior and cover the save coordinator failures without touching a real vault.
-- [ ] 5.5 Run the complete core and native UI suites with an isolated debug fixture, rebuild and redeploy the corrected app, and verify strict OpenSpec validation.
+- [x] 5.2 Verify API-key blank-row filtering, replacement, and explicit deletion through editor submission and `VaultStore`; fix remaining breakage and add passing coverage.
+- [x] 5.3 Extract editor submission into a deterministic, testable path that preserves credential kind, normalizes optional values, and retains stored metadata without revealing secrets; add passing regression tests.
+- [x] 5.4 Verify duplicate merge, favorite updates, editor validation, save failures, cancellation, and repeated submissions; fix their behavior and cover the save coordinator failures without touching a real vault.
+- [x] 5.5 Run the complete core and native UI suites with an isolated debug fixture, rebuild and redeploy the corrected app, and verify strict OpenSpec validation. Complete core suite passed; 20/20 focused editor checks and 146/146 native UI checks passed. Release `a84e05a60dad` is installed and running.
 
 ## Workflow follow-up
 

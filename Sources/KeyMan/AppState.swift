@@ -11,6 +11,12 @@ enum SaveOutcome {
     case failure(Error)
 }
 
+enum DuplicateResolution {
+    case addAnyway
+    case merge
+    case cancel
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var isUnlocked = false
@@ -59,6 +65,7 @@ final class AppState: ObservableObject {
     // Model testing
     #if DEBUG
     var saveFailureForTesting: Error?
+    var duplicateResolutionForTesting: DuplicateResolution?
     #endif
     @Published var modelTestStates: [String: ModelTestState] = [:]
     @Published var selectedTestKeyIDs: [UUID: UUID] = [:]
@@ -426,18 +433,27 @@ final class AppState: ObservableObject {
                 && $0.title.lowercased().trimmingCharacters(in: .whitespaces) == normalizedTitle
                 && $0.account.lowercased().trimmingCharacters(in: .whitespaces) == normalizedAccount
             }) {
-                let alert = NSAlert()
-                alert.messageText = "An item with this name and account already exists."
-                alert.informativeText = "\"\(existing.title)\" / \"\(existing.account)\""
-                alert.addButton(withTitle: "Add Anyway")
-                alert.addButton(withTitle: "Merge")
-                alert.addButton(withTitle: "Cancel")
-                let response = alert.runModal()
-                if response == .alertThirdButtonReturn {
+                var resolution: DuplicateResolution {
+                    #if DEBUG
+                    if let override = duplicateResolutionForTesting { return override }
+                    #endif
+                    let alert = NSAlert()
+                    alert.messageText = "An item with this name and account already exists."
+                    alert.informativeText = "\"\(existing.title)\" / \"\(existing.account)\""
+                    alert.addButton(withTitle: "Add Anyway")
+                    alert.addButton(withTitle: "Merge")
+                    alert.addButton(withTitle: "Cancel")
+                    switch alert.runModal() {
+                    case .alertFirstButtonReturn: return .addAnyway
+                    case .alertSecondButtonReturn: return .merge
+                    default: return .cancel
+                    }
+                }
+                if resolution == .cancel {
                     completion?(.cancelled)
                     return
-                } // Cancel
-                if response == .alertSecondButtonReturn { // Merge
+                }
+                if resolution == .merge { // Merge
                     let incoming = CredentialSubmission(item: item, secret: secret)
                     let merged = CredentialDraft.merge(target: existing, incoming: incoming)
                     performSave(item: merged.item, secret: merged.secret, completion: completion)
@@ -564,12 +580,9 @@ final class AppState: ObservableObject {
     }
 
     func toggleFavorite(for item: CredentialItem) {
-        guard let idx = vault.items.firstIndex(where: { $0.id == item.id }) else { return }
-        var copy = vault
-        copy.items[idx].isFavorite.toggle()
-        vault = copy
+        guard let current = vault.items.first(where: { $0.id == item.id }) else { return }
         run {
-            try store.updateFavorite(itemID: copy.items[idx].id, isFavorite: copy.items[idx].isFavorite)
+            try store.updateFavorite(itemID: current.id, isFavorite: !current.isFavorite)
             if let payload = store.payload { self.vault = payload }
         }
     }

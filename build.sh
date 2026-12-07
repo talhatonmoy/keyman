@@ -7,8 +7,10 @@ CONFIGURATION="${KEYMAN_BUILD_CONFIGURATION:-release}"
 # CLT-only machines cannot compile SwiftUI's macro-based @State (SDK 27+ needs
 # the SwiftUIMacros plugin, which ships only with full Xcode). Pin the last
 # property-wrapper SDK when no Xcode is installed.
+BUILD_OPTIONS=()
 if ! xcode-select -p 2>/dev/null | grep -q "Xcode.app"; then
   export SDKROOT="${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}"
+  BUILD_OPTIONS=(--build-system native)
 fi
 APP_DIR="${KEYMAN_APP_DIR:-$ROOT_DIR/build/KeyMan.app}"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -25,7 +27,7 @@ if ! plutil -replace KeyManBuildID -string "$BUILD_ID" "$CONTENTS_DIR/Info.plist
     plutil -insert KeyManBuildID -string "$BUILD_ID" "$CONTENTS_DIR/Info.plist"
 fi
 
-swift build -c "$CONFIGURATION" --product KeyManApp
+swift build "${BUILD_OPTIONS[@]}" -c "$CONFIGURATION" --product KeyManApp
 
 cp "$ROOT_DIR/.build/$CONFIGURATION/KeyManApp" "$MACOS_DIR/KeyMan"
 chmod +x "$MACOS_DIR/KeyMan"

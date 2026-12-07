@@ -135,8 +135,7 @@ public final class VaultStore {
         cachedKey = try CryptoBox.deriveKey(password: masterPassword, salt: salt, iterations: CryptoBox.iterations)
         var vault = VaultPayload.empty()
         vault.updatedAt = Date()
-        payload = vault
-        try save()
+        try commit(vault)
         return vault
     }
 
@@ -184,21 +183,21 @@ public final class VaultStore {
 
     // MARK: - Backup rotation
 
-    private func rotateBackups() {
+    private func rotateBackups() throws {
         let bakURL = vaultURL.appendingPathExtension("bak")
         let bak1URL = vaultURL.appendingPathExtension("bak.1")
         let bak2URL = vaultURL.appendingPathExtension("bak.2")
-
-        // Rotate: .bak.1 → .bak.2, .bak → .bak.1
+        if FileManager.default.fileExists(atPath: bak2URL.path) {
+            try FileManager.default.removeItem(at: bak2URL)
+        }
         if FileManager.default.fileExists(atPath: bak1URL.path) {
-            try? FileManager.default.moveItem(at: bak1URL, to: bak2URL)
+            try FileManager.default.moveItem(at: bak1URL, to: bak2URL)
         }
         if FileManager.default.fileExists(atPath: bakURL.path) {
-            try? FileManager.default.moveItem(at: bakURL, to: bak1URL)
+            try FileManager.default.moveItem(at: bakURL, to: bak1URL)
         }
-        // Copy current vault → .bak
         if FileManager.default.fileExists(atPath: vaultURL.path) {
-            try? FileManager.default.copyItem(at: vaultURL, to: bakURL)
+            try FileManager.default.copyItem(at: vaultURL, to: bakURL)
         }
     }
 
@@ -208,7 +207,7 @@ public final class VaultStore {
         payload.updatedAt = Date()
         let data = try JSONEncoder.keyMan.encode(payload)
 
-        rotateBackups()
+        try rotateBackups()
 
         let encrypted: Data
         if let cachedKey, let cachedSalt {
@@ -384,19 +383,13 @@ public final class VaultStore {
         guard let index = payload.items.firstIndex(where: { $0.id == item.id }) else {
             throw VaultStoreError.secretMissing
         }
-        var updated = item
-        updated.apiKeys = keys
-        updated.secret = keys.first(where: { !$0.secret.isEmpty })?.secret
+        var updated = payload.items[index]
+        let previousPrimary = updated.primaryAPIKey
+        updated.apiKeys = keys.filter { !$0.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        updated.secret = updated.apiKeys?.first?.secret
         updated.updatedAt = Date()
-        if let existing = payload.items.first(where: { $0.id == item.id }), existing.secret != updated.secret {
-            // Record the previous primary secret as history, matching upsert behavior.
-            let history = existing.secretHistory
-            if let old = existing.secret, !old.isEmpty, old != updated.secret {
-                updated.secretHistory = [SecretEntry(secret: old, changedAt: updated.updatedAt)] + history
-                updated.secretHistory = Array(updated.secretHistory.prefix(5))
-            } else {
-                updated.secretHistory = history
-            }
+        if let old = previousPrimary, !old.isEmpty, old != updated.secret {
+            updated.secretHistory = Array(([SecretEntry(secret: old, changedAt: updated.updatedAt)] + updated.secretHistory).prefix(5))
         }
         payload.items[index] = updated
         try commit(payload)
@@ -415,14 +408,7 @@ public final class VaultStore {
         let encrypted = try Data(contentsOf: url)
         let decrypted = try CryptoBox.decrypt(encrypted, password: masterPassword)
         let backup = try JSONDecoder.keyMan.decode(BackupPayload.self, from: decrypted)
-
-        // Best-effort cleanup of legacy per-credential Keychain entries
-        if let current = payload {
-            for item in current.items {
-                try? keychain.delete(account: item.secretID)
-            }
-        }
-
+        let previous = (payload, password, cachedKey, cachedSalt, lastMigrationLossCount)
         var vault = backup.vault
         for item in vault.items.indices {
             let id = vault.items[item].id
@@ -430,9 +416,7 @@ public final class VaultStore {
                 vault.items[item].secret = secret
             }
         }
-
         password = masterPassword
-        // Restore legacy backup secrets as first-key entries for API credentials.
         for index in vault.items.indices where vault.items[index].kind == CredentialKind.apiKey.rawValue {
             if vault.items[index].apiKeys == nil {
                 vault.items[index].apiKeys = vault.items[index].normalizedAPIKeys() ?? []
@@ -441,11 +425,23 @@ public final class VaultStore {
         let newSalt = CryptoBox.randomSalt()
         cachedSalt = newSalt
         cachedKey = try CryptoBox.deriveKey(password: masterPassword, salt: newSalt, iterations: CryptoBox.iterations)
-        payload = vault
-        lastMigrationLossCount = 0
-        try save()
-        try autoBackupIfEnabled()
-        return vault
+        do {
+            try commit(vault)
+            lastMigrationLossCount = 0
+            // Delete migration fallbacks only after the encrypted replacement is committed.
+            if let current = previous.0 {
+                for item in current.items { try? keychain.delete(account: item.secretID) }
+            }
+            backupAfterCommit()
+            return vault
+        } catch {
+            payload = previous.0
+            password = previous.1
+            cachedKey = previous.2
+            cachedSalt = previous.3
+            lastMigrationLossCount = previous.4
+            throw error
+        }
     }
 
     public func autoBackupIfEnabled() throws {

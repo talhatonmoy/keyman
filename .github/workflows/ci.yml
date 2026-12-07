@@ -36,6 +36,9 @@ jobs:
       - name: Swift suite (executable spec incl. interop fixtures)
         run: |
           swift build --scratch-path .swiftpm-ci --product KeyManTests
+          # Vault tests refuse to run against a real app-support dir; CI must
+          # isolate them the same way test.sh does locally.
+          export KEYMAN_APP_SUPPORT="$PWD/.swiftpm-ci/keyman-tests"
           ./.swiftpm-ci/debug/KeyManTests
       - name: Frontend unit + DOM privacy sweep
         run: pnpm test:ui
@@ -67,8 +70,8 @@ jobs:
         with:
           name: keyman-macos
           path: |
-            src-tauri/target/release/bundle/macos/*.app
-            src-tauri/target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app
+            target/release/bundle/dmg/*.dmg
 
   package-windows:
     name: Package (Windows NSIS + MSI)
@@ -96,8 +99,8 @@ jobs:
         with:
           name: keyman-windows
           path: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
 
   package-linux:
     name: Package (Linux AppImage + deb)
@@ -131,5 +134,5 @@ jobs:
         with:
           name: keyman-linux-${{ matrix.runner }}
           path: |
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            src-tauri/target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
