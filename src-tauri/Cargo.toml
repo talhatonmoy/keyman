@@ -1,0 +1,30 @@
+[package]
+name = "keyman-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KeyMan Tauri desktop app (macOS / Windows / Linux)"
+
+[[bin]]
+name = "keyman-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+keyman-core = { path = "../crates/keyman-core" }
+tauri = { version = "2", features = ["tray-icon"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+keyring = "3"
+arboard = "3"
+thiserror.workspace = true
+tauri-plugin-autostart = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-dialog = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+
+[features]
+default = []

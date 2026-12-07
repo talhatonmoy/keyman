@@ -1,0 +1,21 @@
+{
+  "version" : 1,
+  "createdAt" : "2025-01-01T00:00:00Z",
+  "updatedAt" : "2025-01-02T00:00:00Z",
+  "items" : [
+    {
+      "id" : "33333333-3333-4333-8333-333333333331",
+      "kind" : "API Keys",
+      "title" : "Legacy Fixture",
+      "account" : "old-account",
+      "notes" : "",
+      "tags" : "alpha, beta ,",
+      "model" : "legacy-model",
+      "secret" : "sk-legacy-single",
+      "secretID" : "33333333-3333-4333-8333-333333333331",
+      "createdAt" : "2025-01-01T00:00:00Z",
+      "updatedAt" : "2025-01-02T00:00:00Z"
+    }
+  ],
+  "settings" : { }
+}

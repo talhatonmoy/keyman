@@ -1,0 +1,22 @@
+# Node
+node_modules/
+dist/
+
+# Rust / Tauri
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Swift
+.build/
+.swiftpm/
+*.xcodeproj
+
+# Misc build outputs
+build/
+.dev-keyman-support/
+.ws-store/
+
+# OS / editor junk
+.DS_Store
+*.log

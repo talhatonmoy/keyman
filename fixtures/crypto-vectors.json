@@ -1,0 +1,40 @@
+{
+  "derivation" : [
+    {
+      "iterations" : 1000,
+      "keyHex" : "a69b179e3add3c1e0aaf227a0eb3aa2aa8645ab86fecf6ca00c17512697c719e",
+      "password" : "correct horse battery staple",
+      "saltHex" : "000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "iterations" : 1000,
+      "keyHex" : "69b986a146f862c15f5757a126124b854013b341ee8898bdb779af0ac13f5bd9",
+      "password" : "pässwörd über alles",
+      "saltHex" : "abababababababababababababababab"
+    },
+    {
+      "iterations" : 210000,
+      "keyHex" : "f0515e7138734f85875fad11567fe87c8cb9a87120c4b2fefaad01010e263347",
+      "password" : "keyman-vector-3",
+      "saltHex" : "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+    }
+  ],
+  "sealedDeterministic" : [
+    {
+      "combinedHex" : "aaabacadaeafb0b1b2b3b4b5dc9452e794f6f267d5b4924ffb64b6594fd3bc626a2b706e8cc4830bb66a91b0f66c539bc94e",
+      "iterations" : 1000,
+      "nonceHex" : "aaabacadaeafb0b1b2b3b4b5",
+      "password" : "vector-seal-1",
+      "payload" : "swift-rust payload one",
+      "saltHex" : "000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "combinedHex" : "000102030405060708090a0b50c8316215cda011d20322ed92a2899eef1eae56744fd8cdd63647126b4978ea9b5c75fea63a2c2e9759b6",
+      "iterations" : 1000,
+      "nonceHex" : "000102030405060708090a0b",
+      "password" : "pässwörd",
+      "payload" : "🔐 sealed unicode payload",
+      "saltHex" : "abababababababababababababababab"
+    }
+  ]
+}

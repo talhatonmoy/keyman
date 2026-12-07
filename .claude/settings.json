@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./test.sh)",
+      "Bash(./build.sh)",
+      "Bash(codesign -dv /Users/mdabutalhatonmoy/Documents/keyMan/build/KeyMan.app)"
+    ]
+  }
+}
