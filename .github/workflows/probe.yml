@@ -2,11 +2,7 @@ name: Probe
 on:
   workflow_dispatch:
 jobs:
-  ping-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "linux ok"
   ping-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
-      - run: echo "macos ok"
+      - run: echo "test"
