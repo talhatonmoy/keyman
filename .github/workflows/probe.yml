@@ -1,8 +1,0 @@
-name: Probe
-on:
-  workflow_dispatch:
-jobs:
-  ping-macos:
-    runs-on: macos-latest
-    steps:
-      - run: echo "test"
