@@ -127,6 +127,10 @@ When a save fails validation, the editor SHALL mark the offending field(s) with 
 - **WHEN** the user saves with the Name empty or whitespace-only
 - **THEN** the Name field is marked invalid, receives focus, and an inline error states a name is required
 
+#### Scenario: Persistence failure remains actionable
+- **WHEN** the backend rejects a valid draft during save
+- **THEN** the editor remains open, displays a human-readable error associated with the save action, and does not discard the draft
+
 ### Requirement: Credential kind stability during edit
 The editor SHALL NOT silently change a credential's kind (type) during save operations. The kind used for persistence SHALL match either the existing item's kind (when editing) or the user's explicit selection (when creating).
 

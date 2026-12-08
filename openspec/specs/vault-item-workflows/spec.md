@@ -17,6 +17,10 @@ The system SHALL allow users to create and save a Notes item with a title and no
 - **WHEN** a user saves a Notes item with a title and an empty body
 - **THEN** the item is saved without requiring a secret
 
+#### Scenario: Edit a note without secret material
+- **WHEN** a user edits a saved note, changes its title or body, and submits no secret
+- **THEN** the note saves successfully and remains a Notes item
+
 ### Requirement: Expandable API key details
 The system SHALL allow a user to expand an API key card from its eye control to reveal the key and all saved details, including every model and its notes. The list SHALL keep at most one API key card expanded; expanding another card SHALL close the previously expanded card. Model fields SHALL remain repeatable when editing API keys.
 
