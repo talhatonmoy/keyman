@@ -75,38 +75,58 @@ public final class VaultStore {
 
     public func acquireLock() throws {
         if FileManager.default.fileExists(atPath: lockFileURL.path) {
-            if let contents = try? String(contentsOf: lockFileURL, encoding: .utf8) {
-                let lines = contents.split(separator: "\n")
-                var pid: Int32?
-                var timestamp: Date?
-                for line in lines {
-                    let parts = line.split(separator: "=", maxSplits: 1)
-                    if parts.count == 2 {
-                        let key = parts[0].trimmingCharacters(in: .whitespaces)
-                        let val = parts[1].trimmingCharacters(in: .whitespaces)
-                        if key == "pid" { pid = Int32(val) }
-                        if key == "timestamp" {
-                            let fmt = ISO8601DateFormatter()
-                            timestamp = fmt.date(from: val)
-                        }
-                    }
+            if let parsed = parsedLock(), let pid = parsed.pid, let timestamp = parsed.timestamp {
+                let isRunning = kill(pid, 0) == 0
+                let isStale = Date().timeIntervalSince(timestamp) > 1800 // 30 min
+                if pid == currentPID {
+                    // Our own lock: refresh it instead of treating it as a
+                    // conflict or a stale lock left by another instance.
+                    writeLockFile()
+                    return
                 }
-                if let pid, let timestamp {
-                    let isRunning = kill(pid, 0) == 0
-                    let isStale = Date().timeIntervalSince(timestamp) > 1800 // 30 min
-                    if isRunning && !isStale {
-                        throw VaultStoreError.vaultInUse
-                    }
-                    if !isRunning || isStale {
-                        // Stale lock — caller must confirm break via alert.
-                        // We signal this as a specific error; the caller handles the dialog.
-                        throw VaultStoreError.staleLockFile
-                    }
+                if isRunning && !isStale {
+                    throw VaultStoreError.vaultInUse
+                }
+                if !isRunning || isStale {
+                    // Stale lock — caller must confirm break via alert.
+                    // We signal this as a specific error; the caller handles the dialog.
+                    throw VaultStoreError.staleLockFile
                 }
             }
             // If we can't parse the lock file, treat as stale and remove
         }
         writeLockFile()
+    }
+
+    /// True when a lock file exists that belongs to a dead process or is older
+    /// than the stale threshold. Used by AppState to offer a confirmed break
+    /// instead of silently failing every unlock attempt.
+    public func hasStaleLock() -> Bool {
+        guard FileManager.default.fileExists(atPath: lockFileURL.path) else { return false }
+        guard let parsed = parsedLock(), let pid = parsed.pid, let timestamp = parsed.timestamp else {
+            return true
+        }
+        if pid == currentPID { return false }
+        let isRunning = kill(pid, 0) == 0
+        let isStale = Date().timeIntervalSince(timestamp) > 1800
+        return !isRunning || isStale
+    }
+
+    private func parsedLock() -> (pid: Int32?, timestamp: Date?)? {
+        guard let contents = try? String(contentsOf: lockFileURL, encoding: .utf8) else { return nil }
+        var pid: Int32?
+        var timestamp: Date?
+        let fmt = ISO8601DateFormatter()
+        for line in contents.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                let key = parts[0].trimmingCharacters(in: .whitespaces)
+                let val = parts[1].trimmingCharacters(in: .whitespaces)
+                if key == "pid" { pid = Int32(val) }
+                if key == "timestamp" { timestamp = fmt.date(from: val) }
+            }
+        }
+        return (pid, timestamp)
     }
 
     public func breakStaleLock() throws {
@@ -116,6 +136,15 @@ public final class VaultStore {
 
     public func releaseLock() {
         try? FileManager.default.removeItem(at: lockFileURL)
+    }
+
+    /// Refresh the timestamp of a lock this process already owns. Without a
+    /// heartbeat, a long unlocked session looks stale after the 30-minute
+    /// threshold and another instance can break a live lock.
+    public func refreshLockHeartbeat() {
+        guard FileManager.default.fileExists(atPath: lockFileURL.path),
+              let parsed = parsedLock(), let pid = parsed.pid, pid == currentPID else { return }
+        writeLockFile()
     }
 
     private func writeLockFile() {
@@ -143,6 +172,10 @@ public final class VaultStore {
         let encrypted = try Data(contentsOf: vaultURL)
         let decrypted = try CryptoBox.decrypt(encrypted, password: masterPassword)
         var vault = try JSONDecoder.keyMan.decode(VaultPayload.self, from: decrypted)
+        // The single-writer lock is taken automatically on unlock; a live
+        // instance already holding it is respected. A wrong password fails
+        // above, before this line, so it can never leak the lock.
+        try acquireLock()
         password = masterPassword
         cachedSalt = try CryptoBox.salt(of: encrypted)
         cachedKey = try CryptoBox.deriveKey(from: encrypted, password: masterPassword)
@@ -242,7 +275,7 @@ public final class VaultStore {
         try commit(newPayload)
     }
 
-    public func upsert(item: CredentialItem, secret: String) throws {
+    public func upsert(item: CredentialItem, secret: String, preserveFavorite: Bool = true) throws {
         guard var payload else { throw VaultStoreError.noActiveVault }
         let now = Date()
         if let index = payload.items.firstIndex(where: { $0.id == item.id }) {
@@ -292,7 +325,7 @@ public final class VaultStore {
                 updated.totpSecret = existing.totpSecret
             }
             if updated.tags.isEmpty { updated.tags = existing.tags }
-            updated.isFavorite = item.isFavorite || existing.isFavorite
+            updated.isFavorite = preserveFavorite ? (item.isFavorite || existing.isFavorite) : item.isFavorite
             updated.updatedAt = now
             payload.items[index] = updated
         } else {

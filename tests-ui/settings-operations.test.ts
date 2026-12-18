@@ -17,6 +17,8 @@ const invoke = vi.fn(async (cmd: string, args?: any) => {
     case "autostart_disable": return true;
     case "get_global_shortcut_status":
       return { preferred: "Ctrl+Shift+K", active: "Ctrl+Shift+K", registrationError: null };
+    case "get_default_shortcut": return "CmdOrCtrl+Shift+K";
+    case "clipboard_available": return true;
     case "setup_recovery_phrase": return ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
     default: return undefined;
   }
@@ -91,6 +93,20 @@ test("failed theme and autostart mutations show errors without stale success", a
   expect(await screen.findByTestId("settings-autostart-error")).toHaveTextContent("login items unavailable");
   expect(screen.getByTestId("settings-autostart")).not.toBeChecked();
   expect(screen.queryByTestId("settings-autostart-status")).not.toBeInTheDocument();
+});
+
+test("clipboard unavailable warning and the platform default shortcut are surfaced", async () => {
+  behaviors.clipboard_available = () => false;
+  await openSettings();
+  await fireEvent.click(screen.getByTestId("settings-section-security"));
+  expect(await screen.findByTestId("settings-clipboard-unavailable")).toHaveTextContent(
+    "system clipboard is not available"
+  );
+  await fireEvent.click(screen.getByTestId("settings-back"));
+  await fireEvent.click(screen.getByTestId("settings-section-shortcut"));
+  expect(await screen.findByTestId("settings-shortcut-recovery-hint")).toHaveTextContent(
+    "CmdOrCtrl+Shift+K"
+  );
 });
 
 test("auto-lock and clipboard settings persist independently", async () => {

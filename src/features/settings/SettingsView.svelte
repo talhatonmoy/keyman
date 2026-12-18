@@ -12,6 +12,9 @@
     autostartIsEnabled,
     autostartEnable,
     autostartDisable,
+    forgetMasterPassword,
+    clipboardAvailableCmd,
+    getDefaultShortcut,
     setGlobalShortcut,
     getGlobalShortcutStatus,
     restoreDefaultGlobalShortcut,
@@ -59,6 +62,8 @@
 
   let shortcutStatus = $state<GlobalShortcutStatus | null>(null);
   let shortcutLoadError = $state<string | null>(null);
+  let platformDefaultShortcut = $state<string | null>(null);
+  let clipboardAvailable = $state<boolean | null>(null);
   let recording = $state(false);
   let lastShortcutAttempt = $state<string | null>(null);
 
@@ -106,11 +111,14 @@
     loading = true;
     loadError = null;
     shortcutLoadError = null;
-    const [settingsResult, autostartResult, shortcutResult] = await Promise.allSettled([
-      getSettings(),
-      autostartIsEnabled(),
-      getGlobalShortcutStatus(),
-    ]);
+    const [settingsResult, autostartResult, shortcutResult, defaultShortcutResult, clipboardResult] =
+      await Promise.allSettled([
+        getSettings(),
+        autostartIsEnabled(),
+        getGlobalShortcutStatus(),
+        getDefaultShortcut(),
+        clipboardAvailableCmd(),
+      ]);
 
     if (settingsResult.status === "fulfilled") {
       settings = settingsResult.value;
@@ -136,6 +144,14 @@
           : "The system returned an invalid status."
       }`;
     }
+    platformDefaultShortcut =
+      defaultShortcutResult.status === "fulfilled" && typeof defaultShortcutResult.value === "string"
+        ? defaultShortcutResult.value
+        : null;
+    clipboardAvailable =
+      clipboardResult.status === "fulfilled" && typeof clipboardResult.value === "boolean"
+        ? clipboardResult.value
+        : null;
     loading = false;
     await tick();
     if (section === null && settings) {
@@ -220,25 +236,41 @@
     applySharedTheme(mode);
   }
 
+  // Settings mutations are serialized through one promise chain. Without this,
+  // two different operations (e.g. autolock + clipboard) could read the same
+  // `settings` snapshot, send full objects out of order, or roll back a
+  // sibling operation's successful change when one of them fails.
+  let settingsWriteChain: Promise<void> = Promise.resolve();
+
   async function persistSetting(
     operation: string,
     changes: Partial<VaultSettings>,
     successMessage: string,
   ) {
     if (!settings || pending(operation)) return;
-    const previous = settings;
-    const next = { ...settings, ...changes };
     pendingOperations[operation] = true;
     clearFeedback(operation);
-    settings = next;
-    if (changes.themeMode !== undefined) applyThemeMode(next.themeMode);
+    const run = settingsWriteChain.then(async () => {
+      // Re-read the latest committed state inside the queue, so a queued
+      // write never sends a stale snapshot.
+      if (!settings) return;
+      const previous = settings;
+      const next = { ...settings, ...changes };
+      settings = next;
+      if (changes.themeMode !== undefined) applyThemeMode(next.themeMode);
+      try {
+        await updateSettings(next);
+        operationSuccess(operation, successMessage);
+      } catch (cause) {
+        settings = previous;
+        if (changes.themeMode !== undefined) applyThemeMode(previous.themeMode);
+        operationError(operation, "Could not save the setting; the saved value was restored", cause);
+      }
+    });
+    // Keep the chain alive even if one link rejects.
+    settingsWriteChain = run.catch(() => {});
     try {
-      await updateSettings(next);
-      operationSuccess(operation, successMessage);
-    } catch (cause) {
-      settings = previous;
-      if (changes.themeMode !== undefined) applyThemeMode(previous.themeMode);
-      operationError(operation, "Could not save the setting; the saved value was restored", cause);
+      await run;
     } finally {
       pendingOperations[operation] = false;
     }
@@ -313,6 +345,20 @@
       operationError("password", "Could not change the master password; the current password remains active", cause);
     } finally {
       pendingOperations.password = false;
+    }
+  }
+
+  async function handleForgetRememberedPassword() {
+    if (pending("remember")) return;
+    pendingOperations.remember = true;
+    clearFeedback("remember");
+    try {
+      await forgetMasterPassword();
+      operationSuccess("remember", "Saved master password forgotten");
+    } catch (cause) {
+      operationError("remember", "Could not forget the saved master password", cause);
+    } finally {
+      pendingOperations.remember = false;
     }
   }
 
@@ -543,6 +589,7 @@
         <ShortcutSection
           status={shortcutStatus}
           loadError={shortcutLoadError}
+          defaultShortcut={platformDefaultShortcut}
           {recording}
           pending={pending("shortcut")}
           restorePending={pending("restore-shortcut")}
@@ -561,15 +608,19 @@
         <SecuritySection
           {settings}
           bind:newPassword
+          {clipboardAvailable}
           autoLockPending={pending("autolock")}
           clipboardPending={pending("clipboard")}
           passwordPending={pending("password")}
           autoLockFeedback={feedback("autolock")}
           clipboardFeedback={feedback("clipboard")}
           passwordFeedback={feedback("password")}
+          rememberPending={pending("remember")}
+          rememberFeedback={feedback("remember")}
           onautolock={(value) => void persistSetting("autolock", { autoLockSeconds: value }, "Auto-lock saved")}
           onclipboard={(value) => void persistSetting("clipboard", { clipboardClearSeconds: value }, "Clipboard clearing saved")}
           onchangepassword={handleChangePassword}
+          onforgetremembered={handleForgetRememberedPassword}
           onback={backToIndex}
         />
       </div>

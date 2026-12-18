@@ -8,7 +8,10 @@
     unlockWithRecovery,
     setupRecoveryPhrase,
     lockVault,
+    breakStaleLock,
     listPublicDetails,
+    unlockRemembered,
+    rememberMasterPassword,
     type CredentialPublicDetails,
   } from "./lib/api";
   import CreateVaultView from "./features/vault/CreateVaultView.svelte";
@@ -18,6 +21,7 @@
   import SettingsView from "./features/settings/SettingsView.svelte";
   import Toasts from "./lib/ui/Toasts.svelte";
   import ConfirmDialogHost from "./lib/ui/ConfirmDialogHost.svelte";
+  import { confirmDialog } from "./lib/ui/confirm";
   import { pushToast, clearToasts } from "./lib/ui/toasts";
 
   type Screen = "loading" | "create" | "unlock" | "recovery-phrase" | "main" | "settings";
@@ -45,7 +49,24 @@
       .catch(() => {});
     void (async () => {
       try {
-        screen = (await hasVault()) ? "unlock" : "create";
+        if (!(await hasVault())) {
+          screen = "create";
+          return;
+        }
+        // A master password saved in the OS credential store (opt-in from the
+        // unlock screen) lets the vault open automatically, matching the Swift
+        // app's remembered-password behavior. Missing keyring entries or a
+        // stale password are silent and fall back to the unlock form.
+        try {
+          if (await unlockRemembered()) {
+            await refreshDetails();
+            screen = "main";
+            return;
+          }
+        } catch {
+          // No remembered password, or the credential store is unavailable.
+        }
+        screen = "unlock";
       } catch (e) {
         error = String(e);
         screen = "unlock";
@@ -66,29 +87,78 @@
     }
   }
 
-  async function handleUnlock(password: string) {
+  function unlockFailureText(cause: unknown): string {
+    const message = String(cause);
+    if (message.includes("stale lock")) {
+      return "A stale lock file was found. Break it to continue unlocking.";
+    }
+    if (message.includes("already running")) {
+      return "KeyMan is already running with an unlocked vault.";
+    }
+    return "That master password did not open the vault. Try again, or use your recovery phrase.";
+  }
+
+  async function retryAfterBreakingStaleLock(retry: () => Promise<void>): Promise<boolean> {
+    const choice = await confirmDialog({
+      title: "Break stale lock?",
+      message:
+        "A previous KeyMan instance appears to have crashed and left a lock file. Breaking it and retrying is safe if no other KeyMan is running.",
+      confirmLabel: "Break lock and retry",
+      cancelLabel: "Cancel",
+      danger: true,
+    });
+    if (choice !== "confirm") {
+      unlockError = "A stale lock file is blocking unlock. Close the other KeyMan instance or retry.";
+      return false;
+    }
+    try {
+      await breakStaleLock();
+      await retry();
+      return true;
+    } catch (cause) {
+      unlockError = unlockFailureText(cause);
+      return false;
+    }
+  }
+
+  async function handleUnlock(password: string, remember = false) {
     unlockError = null;
     try {
       await unlock(password);
-      await refreshDetails();
-      screen = "main";
-    } catch {
-      // Inline, next to the field, with a recovery path.
-      unlockError =
-        "That master password did not open the vault. Try again, or use your recovery phrase.";
+    } catch (cause) {
+      if (String(cause).includes("stale lock")) {
+        if (!(await retryAfterBreakingStaleLock(() => unlock(password)))) return;
+      } else {
+        unlockError = unlockFailureText(cause);
+        return;
+      }
     }
+    if (remember) {
+      try {
+        await rememberMasterPassword(password);
+      } catch (e) {
+        pushToast(`Vault unlocked, but the password could not be remembered: ${String(e)}`, "error");
+      }
+    }
+    await refreshDetails();
+    screen = "main";
   }
 
   async function handleRecovery(words: string[]) {
     unlockError = null;
     try {
       await unlockWithRecovery(words);
-      await refreshDetails();
-      screen = "main";
-    } catch {
-      unlockError =
-        "That recovery phrase does not match this vault. Check the 12 words and try again.";
+    } catch (cause) {
+      if (String(cause).includes("stale lock")) {
+        if (!(await retryAfterBreakingStaleLock(() => unlockWithRecovery(words)))) return;
+      } else {
+        unlockError =
+          "That recovery phrase does not match this vault. Check the 12 words and try again.";
+        return;
+      }
     }
+    await refreshDetails();
+    screen = "main";
   }
 
   async function handlePhraseDone() {

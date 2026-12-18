@@ -42,6 +42,76 @@ fn draft(kind: &str, title: &str, rows: Vec<EditorApiKeyRow>) -> EditorDraft {
 }
 
 #[test]
+fn frontend_camel_case_draft_deserializes_and_updates_existing_key() {
+    let mut store = temp_store("camel");
+    store.create("master-password-1").unwrap();
+    let seed_draft = draft(
+        KIND_API_KEY,
+        "Camel Case",
+        vec![row(None, Some("Production"), Some("sk-original"))],
+    );
+    cmd_save_editor(&mut store, seed_draft, DuplicateResolution::Ask).unwrap();
+    let seeded = store.payload().unwrap().items[0].clone();
+    let key_id = seeded.api_keys.as_ref().unwrap()[0].id;
+
+    // This is the shape `EditorView.svelte` invokes the command with.
+    let wire = serde_json::json!({
+        "editingItemId": seeded.id,
+        "kind": seeded.kind,
+        "title": seeded.title,
+        "account": seeded.account,
+        "notes": seeded.notes,
+        "baseUrl": seeded.base_url,
+        "models": seeded.models,
+        "apiKeyRows": [{
+            "existingId": key_id,
+            "reference": "Renamed",
+            "replacementSecret": "sk-replaced",
+        }],
+        "isFavorite": seeded.is_favorite,
+    });
+    let parsed: EditorDraft = serde_json::from_value(wire).unwrap();
+    assert_eq!(parsed.api_key_rows[0].existing_id, Some(key_id));
+    assert_eq!(
+        parsed.api_key_rows[0].replacement_secret.as_deref(),
+        Some("sk-replaced"),
+        "camelCase replacementSecret must be preserved"
+    );
+
+    let outcome = cmd_save_editor(&mut store, parsed, DuplicateResolution::Ask).unwrap();
+    assert_eq!(outcome, SaveEditorOutcome::Saved);
+    let item = &store.payload().unwrap().items[0];
+    let keys = item.api_keys.as_ref().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].id, key_id, "existing key identity must be retained");
+    assert_eq!(keys[0].reference.as_deref(), Some("Renamed"));
+    assert_eq!(keys[0].secret, "sk-replaced");
+}
+
+#[test]
+fn save_outcome_serializes_to_frontend_contract() {
+    assert_eq!(
+        serde_json::to_value(SaveEditorOutcome::Saved).unwrap(),
+        serde_json::json!({"saved": true})
+    );
+    let duplicate = SaveEditorOutcome::Duplicate(DuplicateInfo {
+        existing_id: Uuid::nil(),
+        existing_title: "Dup".to_string(),
+        existing_account: "acct".to_string(),
+    });
+    assert_eq!(
+        serde_json::to_value(&duplicate).unwrap(),
+        serde_json::json!({
+            "duplicate": {
+                "existingId": Uuid::nil().to_string(),
+                "existingTitle": "Dup",
+                "existingAccount": "acct",
+            }
+        })
+    );
+}
+
+#[test]
 fn new_item_with_keys_saves_and_mirrors_primary() {
     let mut store = temp_store("new");
     store.create("master-password-1").unwrap();
@@ -275,4 +345,28 @@ fn toggle_favorite_does_not_affect_secrets() {
 
     cmd_toggle_favorite(&mut store, item_id).unwrap();
     assert!(!store.payload().unwrap().items[0].is_favorite);
+}
+
+#[test]
+fn editor_can_unfavorite_an_existing_item() {
+    let mut store = temp_store("unfavorite");
+    store.create("master-password-1").unwrap();
+    let mut d = draft(KIND_API_KEY, "Favorite toggler", vec![row(None, Some("K"), Some("sk-1"))]);
+    d.is_favorite = true;
+    cmd_save_editor(&mut store, d, DuplicateResolution::Ask).unwrap();
+    let seeded = store.payload().unwrap().items[0].clone();
+    assert!(seeded.is_favorite);
+
+    let mut unfavorite = draft(
+        KIND_API_KEY,
+        "Favorite toggler",
+        vec![row(Some(seeded.api_keys.as_ref().unwrap()[0].id), Some("K"), None)],
+    );
+    unfavorite.editing_item_id = Some(seeded.id);
+    unfavorite.is_favorite = false;
+    cmd_save_editor(&mut store, unfavorite, DuplicateResolution::Ask).unwrap();
+    assert!(
+        !store.payload().unwrap().items[0].is_favorite,
+        "unchecking Favorite in the editor must clear it"
+    );
 }

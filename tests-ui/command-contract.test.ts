@@ -14,9 +14,8 @@ const registeredCommandNames = [
   "unlock",
   "unlock_with_recovery",
   "lock_vault",
+  "break_stale_lock",
   "list_public_details",
-  "upsert_credential",
-  "upsert_api_keys",
   "delete_credential",
   "get_settings",
   "update_settings",
@@ -51,6 +50,17 @@ test("primary copy uses the native clipboard-safe command", async () => {
   expect(invoke).toHaveBeenCalledWith("copy_item_secret", { credentialId: "credential-1" });
   expect("resolveItemSecret" in api).toBe(false);
   expect(api.copyItemSecret.toString()).not.toContain("resolve_item_secret");
+});
+
+test("secret-bearing raw upsert commands stay removed from the IPC surface", () => {
+  expect("upsertCredential" in api).toBe(false);
+  expect("upsertApiKeys" in api).toBe(false);
+  const native = readFileSync(resolve(process.cwd(), "src-tauri/src/main.rs"), "utf8");
+  expect(native).not.toContain("fn upsert_credential");
+  expect(native).not.toContain("fn upsert_api_keys");
+  for (const command of ["upsert_credential", "upsert_api_keys"]) {
+    expect(native).not.toContain(command);
+  }
 });
 
 test("frontend command inventory remains registered by the Tauri handler", () => {

@@ -8,7 +8,7 @@ use tauri::{Emitter, Manager};
 
 use keyman_core::commands as cmd;
 use keyman_core::projection::CredentialPublicDetails;
-use keyman_core::schema::{CredentialItem, VaultSettings};
+use keyman_core::schema::VaultSettings;
 use keyman_core::store::VaultStore;
 
 mod app_preferences;
@@ -42,6 +42,44 @@ fn locked_store<R>(state: &tauri::State<AppState>, f: impl FnOnce(&mut VaultStor
     f(&mut *store)
 }
 
+/// Background vault watchdog: enforces the idle auto-lock setting and refreshes
+/// the single-writer lock-file heartbeat. Both are polled every second so a
+/// short idle timeout is honored and a long-lived session never looks stale
+/// to another KeyMan instance.
+fn start_auto_lock_watchdog(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut ticks_until_heartbeat: u32 = 300;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let state = app.state::<AppState>();
+            if locked_store(&state, |store| store.auto_lock_if_idle()) {
+                // The retained webview must discard decrypted public state and
+                // return to unlock before it is shown again.
+                let _ = app.emit("vault-locked", ());
+                continue;
+            }
+            ticks_until_heartbeat = ticks_until_heartbeat.saturating_sub(1);
+            if ticks_until_heartbeat == 0 {
+                ticks_until_heartbeat = 300;
+                locked_store(&state, |store| {
+                    if store.is_unlocked() {
+                        let _ = keyman_core::lockfile::heartbeat(&store.lock_path);
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// Like `locked_store`, but records a user-driven interaction for the idle
+/// auto-lock timer. The background watchdog deliberately uses the plain
+/// `locked_store` so checking the timer does not itself reset it.
+fn locked_store_active<R>(state: &tauri::State<AppState>, f: impl FnOnce(&mut VaultStore) -> R) -> R {
+    let mut store = state.store.lock().unwrap();
+    store.note_activity();
+    f(&mut *store)
+}
+
 // ---------------------------------------------------------------------------
 // Vault lifecycle + boundary (task 3.1)
 // ---------------------------------------------------------------------------
@@ -71,72 +109,57 @@ fn lock_vault(state: tauri::State<AppState>) {
 }
 
 #[tauri::command]
-fn list_public_details(state: tauri::State<AppState>) -> CmdResult<Vec<CredentialPublicDetails>> {
+fn break_stale_lock(state: tauri::State<AppState>) -> CmdResult<()> {
     locked_store(&state, |store| {
+        cmd::cmd_break_stale_lock(store).map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+fn list_public_details(state: tauri::State<AppState>) -> CmdResult<Vec<CredentialPublicDetails>> {
+    locked_store_active(&state, |store| {
         cmd::cmd_list_public_details(store).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
-fn upsert_credential(
-    state: tauri::State<AppState>,
-    item: CredentialItem,
-    secret: String,
-) -> CmdResult<()> {
-    locked_store(&state, |store| {
-        cmd::cmd_upsert(store, item, secret).map_err(|e| e.to_string())
-    })
-}
-
-#[tauri::command]
-fn upsert_api_keys(
-    state: tauri::State<AppState>,
-    item_id: uuid::Uuid,
-    keys: Vec<keyman_core::schema::ApiKeyEntry>,
-) -> CmdResult<()> {
-    locked_store(&state, |store| {
-        cmd::cmd_upsert_api_keys(store, item_id, keys).map_err(|e| e.to_string())
-    })
-}
-
-#[tauri::command]
 fn delete_credential(state: tauri::State<AppState>, item_id: uuid::Uuid) -> CmdResult<()> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_delete(store, item_id).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
 fn toggle_favorite(state: tauri::State<AppState>, item_id: uuid::Uuid) -> CmdResult<()> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_toggle_favorite(store, item_id).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
 fn get_settings(state: tauri::State<AppState>) -> CmdResult<VaultSettings> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_settings(store).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
 fn update_settings(state: tauri::State<AppState>, settings: VaultSettings) -> CmdResult<()> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_update_settings(store, settings).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
 fn change_master_password(state: tauri::State<AppState>, new_password: String) -> CmdResult<()> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_change_master_password(store, &new_password).map_err(|e| e.to_string())
     })
 }
 
 #[tauri::command]
 fn setup_recovery_phrase(state: tauri::State<AppState>) -> CmdResult<Vec<String>> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_setup_recovery_phrase(store).map_err(|e| e.to_string())
     })
 }
@@ -154,7 +177,7 @@ fn save_credential_editor(
     draft: keyman_core::commands::EditorDraft,
     resolution: keyman_core::commands::DuplicateResolution,
 ) -> CmdResult<keyman_core::commands::SaveEditorOutcome> {
-    locked_store(&state, |store| {
+    locked_store_active(&state, |store| {
         cmd::cmd_save_editor(store, draft, resolution).map_err(|e| e.to_string())
     })
 }
@@ -184,13 +207,17 @@ fn clipboard_clear_seconds(store: &VaultStore) -> u64 {
 
 /// Wake callback for armed secret clears: dispatches the clear onto the
 /// main thread, because arboard/macOS pasteboard is main-thread-only
-/// (platform-appearance-fidelity).
-fn secret_clear_wake(app: tauri::AppHandle, state: tauri::State<AppState>) -> Box<dyn FnOnce() + Send + 'static> {
+/// (platform-appearance-fidelity). The generation travels with the wake so a
+/// superseded timer cannot clear a newer secret early.
+fn secret_clear_wake(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Box<dyn FnOnce(u64) + Send + 'static> {
     let clipboard = state.inner().clipboard.clone();
-    Box::new(move || {
+    Box::new(move |generation| {
         let _ = app.run_on_main_thread(move || {
             if let Ok(mut clipboard) = clipboard.lock() {
-                clipboard.clear_armed_now();
+                clipboard.clear_armed_now(generation);
             }
         });
     })
@@ -237,7 +264,8 @@ fn copy_item_secret(app: tauri::AppHandle, state: tauri::State<AppState>, creden
     // Resolve server-side; the secret crosses no public state, and the
     // frontend only learns the accessibility label.
     let (secret, clear_after) = {
-        let store = state.store.lock().unwrap();
+        let mut store = state.store.lock().unwrap();
+        store.note_activity();
         let clear_after = clipboard_clear_seconds(&store);
         let secret = cmd::cmd_resolve_item_secret(&store, credential_id)
             .map_err(|_| "No secret is stored for this item.".to_string())?;
@@ -262,7 +290,8 @@ fn copy_key(
     key_id: uuid::Uuid,
 ) -> CmdResult<String> {
     let (secret, clear_after) = {
-        let store = state.store.lock().unwrap();
+        let mut store = state.store.lock().unwrap();
+        store.note_activity();
         let clear_after = clipboard_clear_seconds(&store);
         let secret = cmd::cmd_resolve_key(&store, credential_id, key_id)
             .map_err(|_| "That key is not available for this credential.".to_string())?;
@@ -279,6 +308,7 @@ fn copy_key(
 
 #[tauri::command]
 fn copy_plain_text(app: tauri::AppHandle, state: tauri::State<AppState>, text: String) -> CmdResult<()> {
+    locked_store(&state, |store| store.note_activity());
     clipboard_on_main_thread(&app, &state.clipboard, move |panel| {
         panel
             .copy_plain(&text)
@@ -340,7 +370,8 @@ async fn test_model(
     use keyman_core::modeltest as mt;
     // Resolve prerequisites server-side.
     let (base_url, key_secret) = {
-        let store = state.store.lock().unwrap();
+        let mut store = state.store.lock().unwrap();
+        store.note_activity();
         let session = store
             .session()
             .ok_or("No unlocked vault is available.".to_string())?;
@@ -383,9 +414,15 @@ async fn test_model(
                 .to_string()
             })?;
         let status = response.status().as_u16();
-        let body = response
-            .bytes()
+        use std::io::Read;
+        let mut body = Vec::new();
+        response
+            .take(mt::MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
             .map_err(|_| mt::ModelTestError::InvalidResponse.to_string())?;
+        if body.len() as u64 > mt::MAX_RESPONSE_BYTES {
+            return Err(mt::ModelTestError::InvalidResponse.to_string());
+        }
         // Interpret with the selected key so provider echoes are redacted
         // before any message can surface.
         match mt::interpret_response(status, &body, &key_secret) {
@@ -445,27 +482,89 @@ fn totp_status(
 // Connection URL opening (task 4.3)
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-fn open_base_url(url: String) -> CmdResult<()> {
-    let trimmed = url.trim().to_string();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("Only http(s) URLs can be opened.".to_string());
+/// Open a validated http(s) URL with the platform's default handler.
+///
+/// Windows must never go through `cmd /c start`: cmd.exe re-parses its whole
+/// command line, so shell metacharacters inside an attacker-supplied base URL
+/// (`&`, `|`, `^`, `>`) would execute a second command. `ShellExecuteW` hands
+/// the URL to the shell API without command-line parsing.
+#[cfg(windows)]
+fn platform_open_url(url: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lpOperation: *const u16,
+            lpFile: *const u16,
+            lpParameters: *const u16,
+            lpDirectory: *const u16,
+            nShowCmd: i32,
+        ) -> isize;
     }
+    const SW_SHOWNORMAL: i32 = 1;
+    /// ShellExecuteW returns a value greater than 32 on success.
+    const SE_ERR_SUCCESS: isize = 32;
+
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: both buffers are NUL-terminated and outlive the call; Windows
+    // copies what it needs before returning.
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result <= SE_ERR_SUCCESS {
+        return Err("Could not open URL.".to_string());
+    }
+    Ok(())
+}
+
+/// Unix openers are spawned directly (no shell), so the URL is a plain argv
+/// entry and cannot be reinterpreted as a command.
+#[cfg(not(windows))]
+fn platform_open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(all(unix, not(target_os = "macos")))]
     let program = "xdg-open";
-    #[cfg(windows)]
-    let program = "cmd";
-    #[cfg(windows)]
-    let arg = format!("/c start {trimmed}");
-    #[cfg(not(windows))]
-    let arg = trimmed.clone();
     std::process::Command::new(program)
-        .arg(&arg)
+        .arg(url)
         .spawn()
         .map_err(|e| format!("Could not open URL: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+fn open_base_url(url: String) -> CmdResult<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Only http(s) URLs can be opened.".to_string());
+    }
+    // Whitespace or control characters must never reach the platform opener.
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Only http(s) URLs can be opened.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Only http(s) URLs can be opened.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http(s) URLs can be opened.".to_string());
+    }
+    platform_open_url(parsed.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +573,8 @@ fn open_base_url(url: String) -> CmdResult<()> {
 
 #[tauri::command]
 fn export_backup(state: tauri::State<AppState>, path: String) -> CmdResult<()> {
-    let store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap();
+    store.note_activity();
     store
         .export_backup(std::path::Path::new(&path))
         .map_err(|e| e.to_string())
@@ -487,6 +587,7 @@ fn import_backup(
     master_password: String,
 ) -> CmdResult<()> {
     let mut store = state.store.lock().unwrap();
+    store.note_activity();
     store
         .import_backup(std::path::Path::new(&path), &master_password)
         .map_err(|e| e.to_string())
@@ -582,6 +683,8 @@ fn main() {
                     _ => {}
                 })
                 .build(app)?;
+
+            start_auto_lock_watchdog(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -597,10 +700,9 @@ fn main() {
             create_vault,
             unlock,
             lock_vault,
+            break_stale_lock,
             list_public_details,
-            upsert_credential,
             save_credential_editor,
-            upsert_api_keys,
             delete_credential,
             toggle_favorite,
             get_settings,
@@ -662,5 +764,26 @@ mod tests {
                  &VaultStore to helpers (see clipboard_clear_seconds)."
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    #[test]
+    fn vault_watchdog_wires_idle_auto_lock_and_lock_heartbeat() {
+        let source = include_str!("main.rs");
+        assert!(source.contains("fn start_auto_lock_watchdog"));
+        assert!(
+            source.contains("auto_lock_if_idle()"),
+            "the watchdog must enforce the idle auto-lock setting"
+        );
+        assert!(
+            source.contains("keyman_core::lockfile::heartbeat"),
+            "the watchdog must refresh the single-writer lock heartbeat"
+        );
+        assert!(
+            source.contains("start_auto_lock_watchdog(app.handle().clone())"),
+            "the watchdog must be started during app setup"
+        );
     }
 }

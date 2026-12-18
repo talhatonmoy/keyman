@@ -223,6 +223,12 @@ func testTOTPBase32Decode() throws {
     let decoded = TOTPGenerator.base32Decode("MY======")
     try expect(decoded != nil, "Base32 decode should succeed.")
     try expect(decoded!.count == 1, "Base32 'MY' should decode to 1 byte.")
+    // Long real-world secrets must decode byte-for-byte (the accumulator must
+    // not be corrupted by high-bit overflow).
+    let longSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    let longDecoded = TOTPGenerator.base32Decode(longSecret)
+    try expect(longDecoded == Data("12345678901234567890".utf8),
+               "32-character base32 secret must decode to the exact RFC 6238 key bytes.")
 }
 
 // MARK: - Sort order

@@ -9,6 +9,7 @@
   let {
     status,
     loadError,
+    defaultShortcut = null,
     recording,
     pending,
     restorePending,
@@ -23,6 +24,7 @@
   }: {
     status: GlobalShortcutStatus | null;
     loadError: string | null;
+    defaultShortcut?: string | null;
     recording: boolean;
     pending: boolean;
     restorePending: boolean;
@@ -98,7 +100,11 @@
 
   <div class="settings-control-group settings-shortcut-recovery">
     <h4>Restore default</h4>
-    <p class="hint">Explicitly return to the platform default if your preferred shortcut cannot register.</p>
+    <p class="hint" data-testid="settings-shortcut-recovery-hint">
+      Explicitly return to the platform default
+      {#if defaultShortcut}(<code>{defaultShortcut}</code>){/if}
+      if your preferred shortcut cannot register.
+    </p>
     <div class="settings-action-row">
       <Button variant="ghost" busy={restorePending} onclick={onrestore} data-testid="settings-restore-shortcut">
         {restorePending ? "Restoring…" : "Restore default shortcut"}

@@ -64,6 +64,10 @@
   } = $props();
 
   const filled = $derived(name === "star-filled");
+  // The prop type guards compile-time callers, but a runtime lookup can still
+  // receive an unknown name from plain JS or data. Fall back to a known path
+  // rather than rendering `d="undefined"`.
+  const path = $derived(PATHS[name] ?? PATHS.info);
 </script>
 
 <span
@@ -86,6 +90,6 @@
     stroke-linecap="round"
     stroke-linejoin="round"
   >
-    <path d={PATHS[name]} />
+    <path d={path} />
   </svg>
 </span>

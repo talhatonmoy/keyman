@@ -155,7 +155,11 @@ public enum TOTPGenerator {
 
         for char in cleaned {
             guard let idx = base32Alphabet.firstIndex(of: char) else { return nil }
-            value = (value << 5) | base32Alphabet.distance(from: base32Alphabet.startIndex, to: idx)
+            // Only the low 12 bits can ever be pending (bits is at most 12
+            // before extraction), so mask them explicitly. This keeps the
+            // accumulator bounded no matter how long the secret is instead of
+            // relying on signed shift overflow semantics.
+            value = ((value << 5) | base32Alphabet.distance(from: base32Alphabet.startIndex, to: idx)) & 0xFFF
             bits += 5
             if bits >= 8 {
                 bits -= 8

@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "keyman-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "keyman-core",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "keyman-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

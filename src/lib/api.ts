@@ -21,6 +21,7 @@ export interface CredentialPublicDetails {
   keys: PublicApiKeyEntry[];
   notes: string;
   tags: string[];
+  createdAt: string;
   updatedAt: string;
   isFavorite: boolean;
   viewCount: number;
@@ -35,43 +36,12 @@ export interface VaultSettings {
   clipboardClearSeconds: number;
   customCategories: string[];
   sortOrder: string;
-  recoverySeedHash: number[] | null;
+  recoverySeedHash: string | null;
   breachCheckEnabled: boolean;
   lastBreachCheck: string | null;
   icloudSyncEnabled: boolean;
   touchIdEnabled: boolean;
   themeMode: "System" | "Light" | "Dark" | string;
-}
-
-export interface ApiKeyEntry {
-  id: string;
-  reference: string | null;
-  secret: string;
-}
-
-export interface CredentialItem {
-  id: string;
-  kind: string;
-  title: string;
-  account: string;
-  notes: string;
-  tags: string[];
-  baseURL?: string | null;
-  model?: string | null;
-  models: string[];
-  apiKeys?: ApiKeyEntry[] | null;
-  secret?: string | null;
-  secretID: string;
-  createdAt: string;
-  updatedAt: string;
-  totpSecret?: string | null;
-  totpAlgorithm?: "SHA-1" | "SHA-256" | "SHA-512";
-  isFavorite?: boolean;
-  lastViewedAt?: string | null;
-  lastCopiedAt?: string | null;
-  viewCount?: number;
-  copyCount?: number;
-  secretHistory?: { secret: string; changedAt: string }[];
 }
 
 export const hasVault = () => invoke<boolean>("has_vault");
@@ -80,16 +50,13 @@ export const createVault = (masterPassword: string) =>
 export const unlock = (masterPassword: string) =>
   invoke<void>("unlock", { masterPassword });
 export const lockVault = () => invoke<void>("lock_vault");
+export const breakStaleLock = () => invoke<void>("break_stale_lock");
 export const listPublicDetails = () =>
   invoke<CredentialPublicDetails[]>("list_public_details");
 // Secrets are resolved and copied only by the native clipboard command.
 // No secret-bearing resolve command is exposed to the frontend.
 export const copyItemSecret = (credentialId: string) =>
   invoke<string>("copy_item_secret", { credentialId });
-export const upsertCredential = (item: CredentialItem, secret: string) =>
-  invoke<void>("upsert_credential", { item, secret });
-export const upsertApiKeys = (itemId: string, keys: ApiKeyEntry[]) =>
-  invoke<void>("upsert_api_keys", { itemId, keys });
 export const deleteCredential = (itemId: string) =>
   invoke<void>("delete_credential", { itemId });
 export const toggleFavorite = (itemId: string) =>
@@ -163,8 +130,7 @@ export type SortOrder =
 
 export function sortDetails(
   details: CredentialPublicDetails[],
-  order: SortOrder,
-  counts?: Map<string, { view: number; copy: number }>
+  order: SortOrder
 ): CredentialPublicDetails[] {
   const sorted = [...details].sort((a, b) => {
     const nameCmp = a.title.localeCompare(b.title);
@@ -174,13 +140,11 @@ export function sortDetails(
       case "nameDesc":
         return -nameCmp;
       case "createdAtDesc":
-        return b.updatedAt.localeCompare(a.updatedAt);
+        return b.createdAt.localeCompare(a.createdAt);
       case "mostUsed": {
-        const ua = counts?.get(a.id);
-        const ub = counts?.get(b.id);
-        const useA = (ua?.view ?? 0) + (ua?.copy ?? 0);
-        const useB = (ub?.view ?? 0) + (ub?.copy ?? 0);
-        return useB - useA || nameCmp;
+        const useA = a.viewCount + a.copyCount;
+        const useB = b.viewCount + b.copyCount;
+        return useB - useA || b.updatedAt.localeCompare(a.updatedAt);
       }
       case "updatedAtDesc":
       default:

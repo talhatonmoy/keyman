@@ -213,9 +213,25 @@ impl VaultStore {
             .as_deref()
             .ok_or(StoreError::NoActiveVault)?;
         let wrapped = crate::recovery::wrap_master_password(seed, password);
-        let body = format!("{{\"wrappedMasterPassword\":{:?}}}", wrapped);
+        let wrapped_seed = crate::recovery::wrap_seed_with_password(seed, password)
+            .ok_or_else(|| StoreError::Io("could not wrap the recovery seed".into()))?;
+        let body = serde_json::json!({
+            "wrappedMasterPassword": wrapped,
+            "wrappedSeed": wrapped_seed,
+        })
+        .to_string();
         lockfile::atomic_write(&self.recovery_sidecar_path(), body.as_bytes())?;
         Ok(())
+    }
+
+    /// Seed wrapping written by `write_recovery_sidecar`, recoverable only
+    /// with the master password that was current at write time. Used to
+    /// re-wrap the recovery sidecar when the master password changes.
+    pub fn read_recovery_seed(&self, master_password: &str) -> Option<Vec<u8>> {
+        let body = std::fs::read_to_string(self.recovery_sidecar_path()).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let wrapped = parsed.get("wrappedSeed")?.as_str()?;
+        crate::recovery::unwrap_seed_with_password(wrapped, master_password)
     }
 
     pub fn read_recovery_sidecar(&self) -> Option<String> {
@@ -225,6 +241,28 @@ impl VaultStore {
             .get("wrappedMasterPassword")?
             .as_str()
             .map(|s| s.to_string())
+    }
+
+    /// Raw sidecar contents, used to restore the previous sidecar if a
+    /// recovery setup fails halfway through.
+    pub fn read_recovery_sidecar_body(&self) -> Option<String> {
+        std::fs::read_to_string(self.recovery_sidecar_path()).ok()
+    }
+
+    /// Restore a previously captured sidecar body (rollback helper).
+    pub fn write_recovery_sidecar_body(&self, body: &str) -> Result<(), StoreError> {
+        lockfile::atomic_write(&self.recovery_sidecar_path(), body.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn recovery_sidecar_exists(&self) -> bool {
+        self.recovery_sidecar_path().exists()
+    }
+
+    /// Remove the recovery sidecar. Used when it can no longer be valid, e.g.
+    /// after a backup import replaced the vault and its recovery seed hash.
+    pub fn clear_recovery_sidecar(&self) {
+        let _ = std::fs::remove_file(self.recovery_sidecar_path());
     }
 
     // -- Vault lifecycle ----------------------------------------------------
@@ -255,16 +293,13 @@ impl VaultStore {
     }
 
     pub fn unlock(&mut self, master_password: &str) -> Result<VaultPayload, StoreError> {
-        let encrypted = std::fs::read(&self.vault_path)?;
-        let decrypted = envelope::decrypt(&encrypted, master_password)?;
-        let mut payload: VaultPayload = serde_json::from_slice(&decrypted)?;
+        let (mut payload, salt, iterations) = self.read_vault_payload(master_password)?;
         self.password = Some(master_password.to_string());
-        let blob: envelope::EncryptedBlob = serde_json::from_slice(&encrypted)?;
-        self.cached_salt = Some(blob.salt.clone());
+        self.cached_salt = Some(salt.clone());
         self.cached_key = Some(envelope::derive_key(
             master_password,
-            &blob.salt,
-            blob.iterations,
+            &salt,
+            iterations,
         )?);
 
         // Migrate legacy customCategories (Swift unlock parity).
@@ -296,6 +331,20 @@ impl VaultStore {
         Ok(self.session.as_ref().unwrap().payload.clone())
     }
 
+    /// Decrypt the on-disk vault without mutating unlocked state. Used by
+    /// recovery to validate a phrase BEFORE the vault is ever decrypted into a
+    /// live session.
+    pub(crate) fn read_vault_payload(
+        &self,
+        master_password: &str,
+    ) -> Result<(VaultPayload, Vec<u8>, u32), StoreError> {
+        let encrypted = std::fs::read(&self.vault_path)?;
+        let decrypted = envelope::decrypt(&encrypted, master_password)?;
+        let payload: VaultPayload = serde_json::from_slice(&decrypted)?;
+        let blob: envelope::EncryptedBlob = serde_json::from_slice(&encrypted)?;
+        Ok((payload, blob.salt, blob.iterations))
+    }
+
     pub fn lock(&mut self) {
         self.release_lock();
         self.password = None;
@@ -306,6 +355,11 @@ impl VaultStore {
 
     /// Re-key the vault under a new master password (vault-engine spec:
     /// old password no longer opens it).
+    ///
+    /// Fails closed when a recovery sidecar exists that cannot be re-wrapped
+    /// (e.g. a sidecar written before the `wrappedSeed` field existed): the
+    /// password is NOT changed, so the caller can regenerate the phrase first
+    /// instead of silently losing recovery.
     pub fn change_master_password(&mut self, new_password: &str) -> Result<(), StoreError> {
         if new_password.len() < 8 {
             return Err(StoreError::WeakMasterPassword);
@@ -313,12 +367,32 @@ impl VaultStore {
         if self.session.is_none() {
             return Err(StoreError::NoActiveVault);
         }
+        // Decide up front whether the sidecar can follow the re-key, before
+        // any state changes, so a failure leaves nothing half-done.
+        let recoverable_seed = match self.password.clone() {
+            Some(old) => self.read_recovery_seed(&old),
+            None => None,
+        };
+        if self.recovery_sidecar_exists() && recoverable_seed.is_none() {
+            return Err(StoreError::Io(
+                "The saved recovery phrase cannot be re-secured for a new password. \
+                 Generate a new recovery phrase first, then change the password."
+                    .into(),
+            ));
+        }
         let salt = envelope::random_salt();
         let key = envelope::derive_key(new_password, &salt, envelope::PBKDF2_ITERATIONS)?;
         self.password = Some(new_password.to_string());
         self.cached_salt = Some(salt);
         self.cached_key = Some(key);
-        self.save()
+        self.save()?;
+        // Re-wrap the recovery sidecar under the new password. Without this,
+        // recovery unlock would unwrap the stale old password and fail forever
+        // after a password change.
+        if let Some(seed) = recoverable_seed {
+            self.write_recovery_sidecar(&seed)?;
+        }
+        Ok(())
     }
 
     // -- Persistence ----------------------------------------------------------
@@ -507,7 +581,7 @@ impl VaultStore {
             secrets,
         };
         let data = serde_json::to_vec_pretty(&backup)?;
-        let password = self.password.as_deref().unwrap_or("");
+        let password = self.password.as_deref().ok_or(StoreError::NoActiveVault)?;
         let encrypted = envelope::encrypt(&data, password)?;
         lockfile::atomic_write(to, &encrypted)?;
         Ok(())
@@ -545,6 +619,10 @@ impl VaultStore {
         self.session = Some(VaultSession::new(vault));
         self.last_activity = Some(std::time::Instant::now());
         self.save()?;
+        // The imported vault carries its own recovery seed hash, so any
+        // sidecar left from the previous vault wraps the wrong password under
+        // the wrong seed. Drop it: the user must generate a new phrase.
+        self.clear_recovery_sidecar();
         self.auto_backup_if_enabled()?;
         Ok(self.session.as_ref().unwrap().payload.clone())
     }

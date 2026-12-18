@@ -111,6 +111,60 @@ fn encode_decode_round_trip_preserves_values() {
 }
 
 #[test]
+fn recovery_seed_hash_uses_swift_base64_wire_shape() {
+    let mut settings = VaultSettings::defaults();
+    settings.recovery_seed_hash = Some(vec![0xde, 0xad, 0xbe, 0xef]);
+
+    let encoded = serde_json::to_string(&settings).unwrap();
+    assert!(
+        encoded.contains(r#""recoverySeedHash":"3q2+7w==""#),
+        "Rust must encode recoverySeedHash as base64 like Swift Data: {encoded}"
+    );
+    assert!(!encoded.contains("[222,189,190,239]"));
+
+    let decoded: VaultSettings = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.recovery_seed_hash, Some(vec![0xde, 0xad, 0xbe, 0xef]));
+
+    // A Swift-written settings object uses the same base64 string shape.
+    let swift_shape = r#"{
+        "autoLockSeconds": 600,
+        "clipboardClearSeconds": 30,
+        "customCategories": ["API Keys", "Passwords", "Notes"],
+        "recoverySeedHash": "3q2+7w=="
+    }"#;
+    let from_swift: VaultSettings = serde_json::from_str(swift_shape).unwrap();
+    assert_eq!(from_swift.recovery_seed_hash, Some(vec![0xde, 0xad, 0xbe, 0xef]));
+}
+
+#[test]
+fn legacy_integer_array_recovery_seed_hash_still_decodes() {
+    // Regression: vaults written by earlier Rust builds encoded
+    // `recoverySeedHash` as a default `Vec<u8>` (a JSON integer array). A
+    // base64-only decoder rejected those settings, making the whole vault
+    // unopenable with the correct master password. Both shapes must decode.
+    let legacy = r#"{
+        "autoLockSeconds": 600,
+        "clipboardClearSeconds": 30,
+        "customCategories": ["API Keys", "Passwords", "Notes"],
+        "recoverySeedHash": [222, 189, 190, 239]
+    }"#;
+    let decoded: VaultSettings = serde_json::from_str(legacy)
+        .expect("legacy integer-array recoverySeedHash must decode");
+    // 222,189,190,239 == 0xde,0xbd,0xbe,0xef == base64 "3q2+7w=="
+    assert_eq!(decoded.recovery_seed_hash, Some(vec![0xde, 0xbd, 0xbe, 0xef]));
+
+    // Absent, null and empty-string forms must all mean "no phrase".
+    for shape in [
+        r#"{"customCategories": []}"#,
+        r#"{"customCategories": [], "recoverySeedHash": null}"#,
+        r#"{"customCategories": [], "recoverySeedHash": ""}"#,
+    ] {
+        let settings: VaultSettings = serde_json::from_str(shape).unwrap();
+        assert_eq!(settings.recovery_seed_hash, None, "shape {shape}");
+    }
+}
+
+#[test]
 fn real_world_swift_history_shape_decodes() {
     // Regression (found against a real user vault): Swift writes secret
     // history with camelCase `changedAt`. The decoder must accept it — a

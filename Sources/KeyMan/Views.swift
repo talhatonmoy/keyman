@@ -341,7 +341,6 @@ struct UnlockView: View {
                 VStack(spacing: KM.md) {
                     StyledSecureField("Master password", text: $password)
                         .onSubmit { app.unlock(masterPassword: password) }
-                    PasswordStrengthBar(password: password)
 
                     Button("Recover from seed phrase") {
                         isRecovering = true
@@ -568,20 +567,18 @@ struct MainVaultView: View {
                 )
             } else {
                 ScrollView {
-                    ScrollViewReader { proxy in
-                        LazyVStack(spacing: KM.sm) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { _, item in
-                                CredentialRow(
-                                    item: item,
-                                    isExpanded: expandedAPIKeyID == item.id,
-                                    onToggleExpanded: { toggleExpandedAPIKey(item) }
-                                )
-                                    .environmentObject(app)
-                            }
+                    LazyVStack(spacing: KM.sm) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { _, item in
+                            CredentialRow(
+                                item: item,
+                                isExpanded: expandedAPIKeyID == item.id,
+                                onToggleExpanded: { toggleExpandedAPIKey(item) }
+                            )
+                                .environmentObject(app)
                         }
-                        .padding(.horizontal, KM.xl)
-                        .padding(.vertical, KM.sm)
                     }
+                    .padding(.horizontal, KM.xl)
+                    .padding(.vertical, KM.sm)
                 }
                 .scrollIndicators(.automatic)
             }
@@ -936,6 +933,11 @@ struct CredentialRow: View {
                     .foregroundStyle(KeyManTheme.danger(cs))
             }
             .help("Password found in \(count) data breach(es)")
+        case .unknown:
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(KeyManTheme.muted(cs))
+                .help("Breach status unknown — this password was not checked")
         }
     }
 
@@ -1258,6 +1260,12 @@ struct CredentialEditorView: View {
                             SectionLabel("Base URL")
                             StyledTextField(placeholder: "e.g. https://api.openai.com/v1", text: draft.baseURL, isMono: true)
                                 .accessibilityIdentifier("credential-base-url-field")
+                            if ModelTestService.isRemotePlaintextHTTP(draft.baseURL.wrappedValue) {
+                                Text("This base URL uses plaintext HTTP. Remote API keys can be intercepted; use HTTPS or a local address (localhost / 127.0.0.1).")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(KeyManTheme.warning(cs))
+                                    .accessibilityIdentifier("credential-insecure-url-warning")
+                            }
                         }
                     }
 
@@ -1598,7 +1606,6 @@ struct SettingsNavView: View {
     @Environment(\.colorScheme) private var cs
 
     @State private var path = NavigationPath()
-    @State private var hasChanges = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -1705,11 +1712,12 @@ struct SettingsDetailView: View {
             .padding(KM.xxl)
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Save footer
+            // Changes are applied immediately by each control; this action
+            // simply records confirmation and dismisses the section screen.
             HStack {
                 Spacer()
-                Button("Save Changes") {
-                    app.statusMessage = "Settings saved."
+                Button("Done") {
+                    app.statusMessage = "Settings are saved as you change them."
                     dismiss()
                 }
                 .buttonStyle(PrimaryButtonStyle())
@@ -1726,7 +1734,7 @@ struct SettingsDetailView: View {
             }
             ToolbarItem(placement: .navigation) {
                 Button {
-                    path.removeLast()
+                    if !path.isEmpty { path.removeLast() }
                 } label: {
                     Label("Back", systemImage: "chevron.left")
                 }
@@ -2098,9 +2106,13 @@ struct PrimaryButtonStyle: ButtonStyle {
     }
 }
 
+private let shortDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateStyle = .short
+    formatter.timeStyle = .short
+    return formatter
+}()
+
 private func fmtShort(_ date: Date) -> String {
-    let f = DateFormatter()
-    f.dateStyle = .short
-    f.timeStyle = .short
-    return f.string(from: date)
+    shortDateFormatter.string(from: date)
 }

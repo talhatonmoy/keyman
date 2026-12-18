@@ -101,3 +101,14 @@ test("saving from the footer submits the draft and closes the editor", async () 
     expect.objectContaining({ draft: expect.objectContaining({ title: "Footer save" }) })
   );
 });
+
+test("a remote plaintext http base URL warns while loopback does not", async () => {
+  await openEditor();
+  const base = screen.getByTestId("editor-baseurl");
+
+  await fireEvent.input(base, { target: { value: "http://api.example.com/v1" } });
+  expect(await screen.findByTestId("editor-insecure-url")).toBeInTheDocument();
+
+  await fireEvent.input(base, { target: { value: "http://127.0.0.1:11434/v1" } });
+  await waitFor(() => expect(screen.queryByTestId("editor-insecure-url")).not.toBeInTheDocument());
+});

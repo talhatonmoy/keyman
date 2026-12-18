@@ -14,6 +14,10 @@ import Foundation
 public enum BreachStatus: Equatable {
     case safe
     case breached(count: Int)
+    /// The check could not be completed for this item (network failure or a
+    /// prefix that was never fetched). Never report `.safe` for a password
+    /// that was not actually checked.
+    case unknown
 }
 
 public final class BreachService {
@@ -27,6 +31,11 @@ public final class BreachService {
 
     /// Check passwords using HIBP k-anonymity. Only the first 5 chars of each
     /// SHA-1 hash leave the device.
+    ///
+    /// Items whose prefix could not be fetched report `.unknown` and are
+    /// retried on the next call: `lastCheck` is only advanced when every
+    /// prefix succeeded, so a partial failure never suppresses re-checks for
+    /// 24 hours and never masquerades as "safe".
     public func check(items: [CredentialItem]) async throws -> [UUID: BreachStatus] {
         if let lastCheck, Date().timeIntervalSince(lastCheck) < cacheTTL, !cache.isEmpty {
             return mapResults(from: cache, items: items)
@@ -48,8 +57,13 @@ public final class BreachService {
             prefixMap[prefix, default: []].append((item.id, suffix))
         }
 
+        var failedPrefixes = 0
         for prefix in prefixSet {
-            guard let url = URL(string: "https://api.pwnedpasswords.com/range/\(prefix)") else { continue }
+            guard let url = URL(string: "https://api.pwnedpasswords.com/range/\(prefix)") else {
+                failedPrefixes += 1
+                for (itemID, _) in prefixMap[prefix] ?? [] { results[itemID] = .unknown }
+                continue
+            }
             do {
                 let (data, _) = try await session.data(from: url)
                 let body = String(data: data, encoding: .utf8) ?? ""
@@ -63,11 +77,17 @@ public final class BreachService {
                     }
                 }
             } catch {
-                // Network error — leave results empty for this prefix
+                // Network error — report unknown for this prefix and do not
+                // let the failure be cached as a safe result.
+                failedPrefixes += 1
+                for (itemID, _) in prefixMap[prefix] ?? [] { results[itemID] = .unknown }
             }
         }
 
-        self.lastCheck = Date()
+        // Only a fully successful pass may suppress the next check.
+        if failedPrefixes == 0 {
+            self.lastCheck = Date()
+        }
         return results
     }
 
@@ -82,7 +102,9 @@ public final class BreachService {
             let prefix = String(hash.prefix(5))
             let suffix = String(hash.dropFirst(5)).uppercased()
             let key = sha1Hex("\(item.id.uuidString):\(prefix):\(suffix)")
-            results[item.id] = cache[key] ?? .safe
+            // A missing entry means this password was never successfully
+            // checked; it must not be reported as safe.
+            results[item.id] = cache[key] ?? .unknown
         }
         return results
     }

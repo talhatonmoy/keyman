@@ -23,7 +23,10 @@ source_files() {
   find "$ROOT_DIR/crates" "$ROOT_DIR/src-tauri" \
        \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'tauri.conf.json' \) \
        -not -path '*/target/*' -type f | sort
-  find "$ROOT_DIR/src" "$ROOT_DIR/public" -type f 2>/dev/null | sort
+  find "$ROOT_DIR/src" -type f | sort
+  if [ -d "$ROOT_DIR/public" ]; then
+    find "$ROOT_DIR/public" -type f | sort
+  fi
   echo "$ROOT_DIR/package.json"
   echo "$ROOT_DIR/vite.config.ts"
   echo "$ROOT_DIR/tsconfig.json"

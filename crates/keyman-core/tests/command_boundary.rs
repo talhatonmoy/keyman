@@ -131,3 +131,87 @@ fn secondary_summary_matches_swift_shape() {
     assert_eq!(two.keys[1].label, "Key 2");
     assert_eq!(two.keys[1].copy_accessibility_label(), "Copy Key 2");
 }
+
+#[test]
+fn stale_lock_blocks_unlock_until_confirmed_break() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut store = temp_store("stale-lock");
+    store.create("master-password-1").unwrap();
+    cmd_lock(&mut store);
+
+    let old = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(7200);
+    let timestamp = keyman_core::date::format_unix_seconds(old as i64);
+    std::fs::write(
+        &store.lock_path,
+        format!("pid=999999\ntimestamp={timestamp}\n"),
+    )
+    .unwrap();
+
+    assert!(cmd_unlock(&mut store, "master-password-1").is_err());
+    assert!(!store.is_unlocked());
+
+    cmd_break_stale_lock(&mut store).unwrap();
+    cmd_unlock(&mut store, "master-password-1").unwrap();
+    assert!(store.is_unlocked());
+}
+
+#[test]
+fn failed_password_does_not_leak_the_lock() {
+    let mut store = temp_store("wrong-pw-lock");
+    store.create("master-password-1").unwrap();
+    cmd_lock(&mut store);
+
+    assert!(cmd_unlock(&mut store, "wrong-password").is_err());
+    assert!(
+        !store.lock_path.exists(),
+        "a wrong password must not leave a lock file behind"
+    );
+    cmd_unlock(&mut store, "master-password-1").unwrap();
+}
+
+#[test]
+fn create_vault_holds_the_single_writer_lock() {
+    let mut store = temp_store("create-lock");
+    cmd_create(&mut store, "master-password-1").unwrap();
+    assert!(
+        store.lock_path.exists(),
+        "first-run creation must hold the single-writer lock"
+    );
+    // A writer owned by a *different* live process must be refused.
+    let second = VaultStore::with_support_dir(store.vault_path.parent().unwrap().parent().unwrap());
+    let foreign = std::os::unix::process::parent_id();
+    std::fs::write(
+        &second.lock_path,
+        format!(
+            "pid={foreign}\ntimestamp={}\n",
+            keyman_core::date::format_unix_seconds(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+            )
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        second.acquire_lock(),
+        Err(keyman_core::store::StoreError::VaultInUse)
+    ));
+    cmd_lock(&mut store);
+    assert!(!store.lock_path.exists());
+}
+
+#[test]
+fn failed_create_does_not_leak_the_lock() {
+    let mut store = temp_store("create-fail");
+    assert!(cmd_create(&mut store, "short").is_err());
+    assert!(
+        !store.lock_path.exists(),
+        "a rejected master password must not leave a lock behind"
+    );
+}

@@ -45,15 +45,39 @@ impl From<crate::envelope::EnvelopeError> for CommandError {
 }
 
 pub fn cmd_create(store: &mut VaultStore, master_password: &str) -> Result<(), CommandError> {
-    store
-        .create(master_password)
-        .map_err(CommandError::from)?;
-    Ok(())
+    // First-run creation must also hold the single-writer lock, otherwise a
+    // second instance can write the brand-new vault concurrently. Release it
+    // again if creation fails so a failed attempt never leaks the lock.
+    store.acquire_lock().map_err(CommandError::from)?;
+    match store.create(master_password) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            store.release_lock();
+            Err(CommandError::from(error))
+        }
+    }
 }
 
 pub fn cmd_unlock(store: &mut VaultStore, master_password: &str) -> Result<(), CommandError> {
-    store.unlock(master_password).map_err(CommandError::from)?;
-    store.acquire_lock().ok(); // best-effort; stale detection surfaces via errors on save
+    // Take the single-writer lock first so a live second instance is refused
+    // before any decrypted state exists. A failed password must not leak the
+    // lock we just acquired.
+    store.acquire_lock().map_err(CommandError::from)?;
+    match store.unlock(master_password) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            store.release_lock();
+            Err(CommandError::from(error))
+        }
+    }
+}
+
+/// Break a stale lock after user confirmation. The lock is then released so
+/// the next unlock attempt acquires it cleanly (the confirmation flow retries
+/// `cmd_unlock` immediately afterwards).
+pub fn cmd_break_stale_lock(store: &mut VaultStore) -> Result<(), CommandError> {
+    store.break_stale_lock().map_err(CommandError::from)?;
+    store.release_lock();
     Ok(())
 }
 
@@ -132,17 +156,38 @@ pub fn cmd_has_vault(store: &VaultStore) -> bool {
 /// in settings, and wrap the master password under the seed in the
 /// `keyman.recovery` sidecar so the phrase can restore access. The words are
 /// displayed exactly once.
+///
+/// The sidecar is written before the settings hash is committed, and the
+/// previous sidecar is restored if committing fails, so the vault never
+/// advertises a phrase that the sidecar cannot actually serve.
 pub fn cmd_setup_recovery_phrase(store: &mut VaultStore) -> Result<Vec<String>, CommandError> {
     if store.session().is_none() {
         return Err(CommandError::NoActiveVault);
     }
-    let mut settings = store.payload().unwrap().settings.clone();
+    let previous_settings = store.payload().unwrap().settings.clone();
+    let previous_sidecar = store.read_recovery_sidecar_body();
+    let had_sidecar = store.recovery_sidecar_exists();
+
+    let mut settings = previous_settings.clone();
     let words = crate::recovery::attach_recovery_phrase(&mut settings);
-    store.update_settings(settings).map_err(CommandError::from)?;
-    if let Some(seed) = crate::recovery::seed(&words) {
-        store
-            .write_recovery_sidecar(&seed)
-            .map_err(CommandError::from)?;
+    let seed = crate::recovery::seed(&words);
+
+    if let Some(seed) = seed.as_ref() {
+        if let Err(error) = store.write_recovery_sidecar(seed) {
+            store.clear_recovery_sidecar();
+            return Err(CommandError::from(error));
+        }
+    }
+    if let Err(error) = store.update_settings(settings) {
+        // Roll the sidecar back so settings and sidecar stay consistent.
+        match previous_sidecar.as_deref() {
+            Some(body) => {
+                let _ = store.write_recovery_sidecar_body(body);
+            }
+            None if had_sidecar => store.clear_recovery_sidecar(),
+            None => {}
+        }
+        return Err(CommandError::from(error));
     }
     Ok(words)
 }
@@ -169,19 +214,26 @@ pub fn cmd_unlock_with_recovery(
         }
     }
 
-    // A phrase that cannot unwrap the sidecar AND cannot decrypt the vault
-    // is simply the wrong phrase for this vault.
-    store
-        .unlock(&credential)
+    // Validate the phrase against the stored seed hash BEFORE the vault is
+    // ever decrypted into a live session. The vault is opened in a detached
+    // read first, so a wrong phrase never exposes decrypted secrets or leaves
+    // a session behind; only after the hash matches do we call `unlock`.
+    let candidate = store
+        .read_vault_payload(&credential)
         .map_err(|_| CommandError::InvalidIdentity)?;
-    let stored_hash = store
-        .payload()
-        .and_then(|p| p.settings.recovery_seed_hash.clone());
-    if stored_hash.as_deref() != Some(seed_hash.as_slice()) {
-        store.lock();
+    if candidate.0.settings.recovery_seed_hash.as_deref() != Some(seed_hash.as_slice()) {
         return Err(CommandError::InvalidIdentity);
     }
-    Ok(())
+    // Acquire the lock before creating a live session, and release it if the
+    // unlock unexpectedly fails so a failed attempt never leaks the lock.
+    store.acquire_lock().map_err(CommandError::from)?;
+    match store.unlock(&credential) {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            store.release_lock();
+            Err(CommandError::InvalidIdentity)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +243,7 @@ pub fn cmd_unlock_with_recovery(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditorApiKeyRow {
     /// Stable id of an existing row; `None` = new row.
     #[serde(default)]
@@ -244,13 +297,28 @@ pub struct DuplicateInfo {
     pub existing_account: String,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SaveEditorOutcome {
     Saved,
     /// Same kind + normalized title + account exists; caller must confirm
     /// Add-Anyway or Merge (Swift parity).
     Duplicate(DuplicateInfo),
+}
+
+// The frontend contract is a JSON object: `{"saved": true}` on success or
+// `{"duplicate": {...}}` when the caller must resolve a duplicate. A derived
+// unit-variant enum would serialize `Saved` as the bare string "saved", which
+// makes the frontend's `"duplicate" in outcome` check throw a TypeError.
+impl serde::Serialize for SaveEditorOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            SaveEditorOutcome::Saved => map.serialize_entry("saved", &true)?,
+            SaveEditorOutcome::Duplicate(info) => map.serialize_entry("duplicate", info)?,
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
@@ -453,7 +521,7 @@ pub fn cmd_save_editor(
     if let Some(algorithm) = draft.totp_algorithm {
         item.totp_algorithm = algorithm;
     }
-    item.is_favorite = draft.is_favorite || item.is_favorite;
+    item.is_favorite = draft.is_favorite;
     let secret_arg = item.secret.clone().unwrap_or_default();
     store.upsert(item, secret_arg).map_err(CommandError::from)?;
     Ok(SaveEditorOutcome::Saved)

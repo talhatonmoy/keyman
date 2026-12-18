@@ -440,6 +440,23 @@ pub fn unwrap_master_password(seed: &[u8], wrapped: &str) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// Store the recovery seed encrypted under the current master password so a
+/// later password change can re-wrap `wrappedMasterPassword` without the
+/// user re-entering the 12-word phrase.
+pub fn wrap_seed_with_password(seed: &[u8], master_password: &str) -> Option<String> {
+    use base64::Engine as _;
+    let encrypted = crate::envelope::encrypt(seed, master_password).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(encrypted))
+}
+
+/// Decrypt the seed that `wrap_seed_with_password` stored, using the old
+/// master password at the moment of a password change.
+pub fn unwrap_seed_with_password(wrapped: &str, master_password: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let encrypted = base64::engine::general_purpose::STANDARD.decode(wrapped).ok()?;
+    crate::envelope::decrypt(&encrypted, master_password).ok()
+}
+
 #[cfg(test)]
 mod wrap_tests {
     use super::*;

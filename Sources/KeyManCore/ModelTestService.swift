@@ -43,6 +43,9 @@ public final class ModelTestService {
 
     static let requestTimeout: TimeInterval = 20
     static let resourceTimeout: TimeInterval = 30
+    /// Upper bound for a provider response body, matching the Rust engine.
+    /// Larger responses are treated as unreadable instead of being buffered.
+    static let maxResponseBytes = 1_048_576
 
     public init(session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -68,6 +71,19 @@ public final class ModelTestService {
             return false
         }
         return true
+    }
+
+    /// True when the URL would send the API key over plaintext HTTP to a
+    /// non-loopback host. Loopback gateways (localhost / 127.0.0.1 / ::1)
+    /// are exempt because nothing leaves the machine.
+    public static func isRemotePlaintextHTTP(_ value: String?) -> Bool {
+        guard let value else { return false }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("http://"),
+              let url = URL(string: trimmed),
+              let host = url.host?.lowercased() else { return false }
+        let loopback: Set<String> = ["localhost", "127.0.0.1", "::1", "[::1]"]
+        return !loopback.contains(host)
     }
 
     /// Builds the request. Exposed for tests; no network is performed.
@@ -143,6 +159,11 @@ public final class ModelTestService {
             throw ModelTestError.timeout
         } catch {
             throw ModelTestError.transportFailure
+        }
+        // `session.data(for:)` already buffered the body, so reject an
+        // oversized response before any parsing work touches it.
+        guard data.count <= Self.maxResponseBytes else {
+            throw ModelTestError.invalidResponse
         }
         guard let http = response as? HTTPURLResponse else {
             throw ModelTestError.invalidResponse

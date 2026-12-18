@@ -113,10 +113,8 @@ enum DebugFixture {
               let childElements = children as? [AXUIElement] else {
             return lines.joined(separator: "\n")
         }
-        if let childElements = children as? [AXUIElement] {
-            for child in childElements.filter({ depth > 0 || attribute($0, name: kAXRoleAttribute) == "AXWindow" }) {
-                lines.append(accessibilityTree(child, depth: depth + 1))
-            }
+        for child in childElements.filter({ depth > 0 || attribute($0, name: kAXRoleAttribute) == "AXWindow" }) {
+            lines.append(accessibilityTree(child, depth: depth + 1))
         }
         return lines.joined(separator: "\n")
     }

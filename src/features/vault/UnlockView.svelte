@@ -13,6 +13,7 @@
   let busy = $state(false);
   let showPassword = $state(false);
   let passwordTouched = $state(false);
+  let remember = $state(false);
 
   let {
     onunlock,
@@ -20,7 +21,7 @@
     error = null,
     onswitch = () => {},
   }: {
-    onunlock: (pw: string) => void | Promise<void>;
+    onunlock: (pw: string, remember?: boolean) => void | Promise<void>;
     onrecover: (words: string[]) => void | Promise<void>;
     /** Inline error shown next to the field, with a recovery path. */
     error?: string | null;
@@ -44,7 +45,7 @@
     if (!password || busy) return;
     busy = true;
     try {
-      await onunlock(password);
+      await onunlock(password, remember);
     } finally {
       busy = false;
     }
@@ -93,6 +94,10 @@
           <Icon name={showPassword ? "eye-off" : "eye"} size={16} />
         </button>
       </div>
+    </label>
+    <label class="inline remember-password">
+      <input type="checkbox" bind:checked={remember} data-testid="unlock-remember" />
+      Remember master password on this device
     </label>
     {#if error}
       <p class="field-error" id="unlock-error" role="alert" data-testid="unlock-error">

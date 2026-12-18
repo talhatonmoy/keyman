@@ -31,34 +31,18 @@ function scheduleDismiss(id: number) {
 
 /** Shows a toast. Duplicate consecutive messages refresh the existing one. */
 export function pushToast(message: string, kind: ToastKind = "success") {
-  let reused = false;
+  let id: number | null = null;
   toasts.update((list) => {
     const last = list[list.length - 1];
     if (last && last.message === message && last.kind === kind) {
-      reused = true;
+      id = last.id;
       return [...list];
     }
     const toast: Toast = { id: nextId++, kind, message };
+    id = toast.id;
     return [...list, toast];
   });
-  if (reused) {
-    const id = toastsIdOf(message, kind);
-    if (id !== null) scheduleDismiss(id);
-    return;
-  }
-  const id = toastsIdOf(message, kind);
   if (id !== null) scheduleDismiss(id);
-}
-
-function toastsIdOf(message: string, kind: ToastKind): number | null {
-  let found: number | null = null;
-  const unsubscribe = toasts.subscribe((list) => {
-    for (const toast of list) {
-      if (toast.message === message && toast.kind === kind) found = toast.id;
-    }
-  });
-  unsubscribe();
-  return found;
 }
 
 /** Removes a toast immediately. */

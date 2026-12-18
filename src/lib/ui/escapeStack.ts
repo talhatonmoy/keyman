@@ -28,11 +28,18 @@ function install() {
   window.addEventListener("keydown", onKeydown, true);
 }
 
+function uninstallIfEmpty() {
+  if (!installed || handlers.length > 0) return;
+  installed = false;
+  window.removeEventListener("keydown", onKeydown, true);
+}
+
 export function pushEscapeHandler(handler: Handler): () => void {
   install();
   handlers.push(handler);
   return () => {
     const index = handlers.indexOf(handler);
     if (index >= 0) handlers.splice(index, 1);
+    uninstallIfEmpty();
   };
 }

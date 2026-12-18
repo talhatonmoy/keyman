@@ -13,6 +13,59 @@ use uuid::Uuid;
 
 pub use crate::date::IsoDate;
 
+/// Vault settings carry `recoverySeedHash: Data?`. Swift's `Data` Codable
+/// representation is a base64 string, so that is the canonical wire shape and
+/// what Rust now writes.
+///
+/// Decoding must also accept the legacy JSON integer array that earlier Rust
+/// builds wrote (a default `Vec<u8>`), otherwise every vault created before
+/// this field was aligned fails to decode its settings and the vault becomes
+/// unopenable — the password is correct, the payload is intact, and only the
+/// settings block is rejected.
+mod base64_opt {
+    use base64::Engine as _;
+    use serde::Deserialize;
+
+    pub fn encode(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        // Accept null, the canonical base64 string, and the legacy array.
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(text)) => {
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                base64::engine::general_purpose::STANDARD
+                    .decode(text.as_bytes())
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+            Some(serde_json::Value::Array(items)) => {
+                let mut bytes = Vec::with_capacity(items.len());
+                for item in items {
+                    let byte = item
+                        .as_u64()
+                        .filter(|value| *value <= u8::MAX as u64)
+                        .ok_or_else(|| {
+                            serde::de::Error::custom("recoverySeedHash array must hold bytes")
+                        })?;
+                    bytes.push(byte as u8);
+                }
+                Ok(Some(bytes))
+            }
+            Some(_) => Err(serde::de::Error::custom(
+                "recoverySeedHash must be a base64 string or a byte array",
+            )),
+        }
+    }
+}
+
 /// Built-in credential kinds (legacy `CredentialKind`).
 pub const KIND_API_KEY: &str = "API Keys";
 pub const KIND_PASSWORD: &str = "Passwords";
@@ -183,6 +236,7 @@ mod settings_serde {
         clipboard_clear_seconds: i64,
         custom_categories: Option<Vec<String>>,
         sort_order: Option<SortOrder>,
+        #[serde(default, with = "base64_opt")]
         recovery_seed_hash: Option<Vec<u8>>,
         #[serde(default)]
         breach_check_enabled: bool,
@@ -229,7 +283,7 @@ mod settings_serde {
                 map.serialize_entry("sortOrder", &self.sort_order)?;
             }
             if let Some(h) = &self.recovery_seed_hash {
-                map.serialize_entry("recoverySeedHash", h)?;
+                map.serialize_entry("recoverySeedHash", &base64_opt::encode(h))?;
             }
             if self.breach_check_enabled {
                 map.serialize_entry("breachCheckEnabled", &self.breach_check_enabled)?;

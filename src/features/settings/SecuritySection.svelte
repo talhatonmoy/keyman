@@ -9,28 +9,36 @@
   let {
     settings,
     newPassword = $bindable(),
+    clipboardAvailable = null,
     autoLockPending,
     clipboardPending,
     passwordPending,
     autoLockFeedback,
     clipboardFeedback,
     passwordFeedback,
+    rememberPending,
+    rememberFeedback,
     onautolock,
     onclipboard,
     onchangepassword,
+    onforgetremembered,
     onback,
   }: {
     settings: VaultSettings;
     newPassword: string;
+    clipboardAvailable?: boolean | null;
     autoLockPending: boolean;
     clipboardPending: boolean;
     passwordPending: boolean;
     autoLockFeedback: Feedback;
     clipboardFeedback: Feedback;
     passwordFeedback: Feedback;
+    rememberPending: boolean;
+    rememberFeedback: Feedback;
     onautolock: (value: number) => void;
     onclipboard: (value: number) => void;
     onchangepassword: () => void;
+    onforgetremembered: () => void;
     onback: () => void;
   } = $props();
 
@@ -77,6 +85,11 @@
       <option value="0">Never</option>
     </select>
     <OperationFeedback operation="clipboard" feedback={clipboardFeedback} />
+    {#if clipboardAvailable === false}
+      <p class="hint" role="status" data-testid="settings-clipboard-unavailable">
+        The system clipboard is not available on this device. Copy actions will report an error.
+      </p>
+    {/if}
   </div>
 
   <div class="settings-control-group settings-sensitive-control">
@@ -113,5 +126,24 @@
       {passwordPending ? "Changing password…" : "Change master password"}
     </Button>
     <OperationFeedback operation="password" feedback={passwordFeedback} />
+  </div>
+
+  <div class="settings-control-group">
+    <h4>Remembered master password</h4>
+    <p class="hint">
+      Select “Remember master password on this device” when unlocking to let KeyMan open the vault
+      automatically using the system credential store. Remove that saved password here.
+    </p>
+    <div class="settings-action-row">
+      <Button
+        variant="ghost"
+        busy={rememberPending}
+        onclick={onforgetremembered}
+        data-testid="settings-forget-password"
+      >
+        {rememberPending ? "Forgetting…" : "Forget saved master password"}
+      </Button>
+    </div>
+    <OperationFeedback operation="remember" feedback={rememberFeedback} />
   </div>
 </SectionShell>

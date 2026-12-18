@@ -10,6 +10,9 @@ use serde_json::Value;
 
 pub const REQUEST_TIMEOUT_SECS: u64 = 20;
 pub const RESOURCE_TIMEOUT_SECS: u64 = 30;
+/// Upper bound for a provider response body. Anything larger is treated as an
+/// unreadable response instead of buffering unbounded data in memory.
+pub const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelTestError {

@@ -192,10 +192,24 @@ fn lock_file_prevents_second_writer() {
     let mut store = temp_store("lockfile");
     store.create("master-password-1").unwrap();
     store.acquire_lock().unwrap();
-    // A second live writer is refused.
+    // Re-acquiring our own lock is a heartbeat refresh, not a conflict.
+    store.acquire_lock().unwrap();
+
+    // A second writer owned by a *different* live process is refused.
     let second = VaultStore::with_support_dir(
         store.vault_path.parent().unwrap().parent().unwrap(),
     );
+    let foreign = std::os::unix::process::parent_id();
+    std::fs::write(
+        &second.lock_path,
+        format!("pid={foreign}\ntimestamp={}\n", keyman_core::date::format_unix_seconds(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        )),
+    )
+    .unwrap();
     assert!(matches!(
         second.acquire_lock(),
         Err(keyman_core::store::StoreError::VaultInUse)
@@ -274,4 +288,29 @@ fn writes_reverse_direction_fixture_for_swift() {
     settings.auto_lock_seconds = 777;
     store.update_settings(settings).unwrap();
     std::fs::copy(&store.vault_path, &path).unwrap();
+}
+
+#[test]
+fn export_backup_requires_an_unlocked_master_password() {
+    let dir = std::env::temp_dir().join(format!(
+        "keyman-backup-locked-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = VaultStore::with_support_dir(&dir);
+    let backup_path = dir.join("locked.keymanbackup");
+    // No session/password: export must fail closed instead of encrypting
+    // under an empty password.
+    assert!(matches!(
+        store.export_backup(&backup_path),
+        Err(keyman_core::store::StoreError::NoActiveVault)
+    ));
+    assert!(!backup_path.exists());
+
+    store.create("master-password-1").unwrap();
+    store.export_backup(&backup_path).unwrap();
+    assert!(backup_path.exists());
 }

@@ -52,7 +52,6 @@ final class AppState: ObservableObject {
     // Recovery
     @Published var showingRecoveryPhrase = false
     @Published var recoveryPhrase: [String]?
-    @Published var vaultJustCreated = false
 
     // Touch ID
     @Published var touchIDEnabled = false
@@ -186,6 +185,7 @@ final class AppState: ObservableObject {
 
     let store = VaultStore()
     private var lockTimer: Timer?
+    private var lockHeartbeatTimer: Timer?
     private let masterPasswordAccount = "vault-master-password"
     private var hasAttemptedAutoUnlock = false
 
@@ -271,22 +271,49 @@ final class AppState: ObservableObject {
         attemptAutomaticUnlock()
     }
 
+    /// If a stale lock exists, ask the user before breaking it. Returns whether
+    /// the operation may continue and whether this call actually broke a lock
+    /// (so a failed password attempt can release the lock it just claimed).
+    private func breakStaleLockIfNeeded() -> (allowed: Bool, broke: Bool) {
+        guard store.hasStaleLock() else { return (true, false) }
+        let alert = NSAlert()
+        alert.messageText = "A stale KeyMan lock was found."
+        alert.informativeText = "The previous KeyMan instance may have crashed. Break the stale lock and continue?"
+        alert.addButton(withTitle: "Break Lock")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return (false, false) }
+        do {
+            try store.breakStaleLock()
+            return (true, true)
+        } catch {
+            self.errorMessage = friendly(error)
+            return (false, false)
+        }
+    }
+
     func createVault(masterPassword: String) {
+        let stale = breakStaleLockIfNeeded()
+        guard stale.allowed else { return }
         let store = store
         let shouldRemember = unlockAutomatically
         let passwordAccount = masterPasswordAccount
         runBusy("Creating encrypted vault...") {
-            let payload = try store.create(masterPassword: masterPassword)
-            if shouldRemember {
-                try? KeychainService.shared.save(secret: masterPassword, account: passwordAccount)
+            try store.acquireLock()
+            do {
+                let payload = try store.create(masterPassword: masterPassword)
+                if shouldRemember {
+                    try? KeychainService.shared.save(secret: masterPassword, account: passwordAccount)
+                }
+                return payload
+            } catch {
+                store.releaseLock()
+                throw error
             }
-            return payload
         } onSuccess: { payload in
             self.vault = payload
             self.isUnlocked = true
             self.needsSetup = false
             self.selectedKind = self.vault.settings.customCategories.first
-            self.vaultJustCreated = true
             self.resetAutoLock()
             self.startTOTPTimer()
             self.registerSSHKeys()
@@ -294,16 +321,18 @@ final class AppState: ObservableObject {
     }
 
     func unlock(masterPassword: String) {
+        let stale = breakStaleLockIfNeeded()
+        guard stale.allowed else { return }
         let store = store
         let shouldRemember = unlockAutomatically
         let passwordAccount = masterPasswordAccount
-        runBusy("Unlocking vault...") {
+        runBusy("Unlocking vault...", work: {
             let payload = try store.unlock(masterPassword: masterPassword)
             if shouldRemember {
                 try? KeychainService.shared.save(secret: masterPassword, account: passwordAccount)
             }
             return payload
-        } onSuccess: { payload in
+        }, onSuccess: { payload in
             self.vault = payload
             self.isUnlocked = true
             self.needsSetup = false
@@ -312,7 +341,11 @@ final class AppState: ObservableObject {
             self.reportMigrationLoss()
             self.startTOTPTimer()
             self.registerSSHKeys()
-        }
+        }, onFailure: { _ in
+            // We broke a stale lock before validating the password; do not
+            // leave our own lock behind if the password was wrong.
+            if stale.broke { store.releaseLock() }
+        })
     }
 
     /// Unlock using a BIP39 recovery seed phrase.
@@ -325,8 +358,10 @@ final class AppState: ObservableObject {
         let _ = seedHash // used in validation check below
         // We need to read the vault file header to get salt/iterations for key derivation
         // The seed acts as the "password" for PBKDF2
+        let stale = breakStaleLockIfNeeded()
+        guard stale.allowed else { return }
         let store = store
-        runBusy("Recovering vault...") {
+        runBusy("Recovering vault...", work: {
             // Decrypt the vault using the seed as the master password
             let seedPassword = seed.base64EncodedString()
             let payload = try store.unlock(masterPassword: seedPassword)
@@ -340,7 +375,7 @@ final class AppState: ObservableObject {
                 return Optional<VaultPayload>.none
             }
             return Optional(payload)
-        } onSuccess: { payload in
+        }, onSuccess: { payload in
             guard let payload else {
                 self.errorMessage = "Recovery phrase does not match this vault."
                 return
@@ -352,7 +387,9 @@ final class AppState: ObservableObject {
             self.resetAutoLock()
             self.startTOTPTimer()
             self.statusMessage = "Vault recovered. Set a new master password in Settings."
-        }
+        }, onFailure: { _ in
+            if stale.broke { store.releaseLock() }
+        })
     }
 
     /// Complete recovery phrase setup: generate, store hash, display words.
@@ -373,7 +410,6 @@ final class AppState: ObservableObject {
     func dismissRecoveryPhrase() {
         recoveryPhrase = nil
         showingRecoveryPhrase = false
-        vaultJustCreated = false
         statusMessage = "Recovery phrase saved. Keep it safe."
     }
 
@@ -400,6 +436,14 @@ final class AppState: ObservableObject {
     private func startTOTPTimer() {
         stopTOTPTimer()
         totpTick = Date()
+        // Refresh the single-writer lock timestamp every 5 minutes so a live
+        // unlocked session never looks stale to another instance. Started and
+        // stopped alongside the TOTP timer (i.e. only while unlocked).
+        lockHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.refreshLockHeartbeat()
+            }
+        }
         totpTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.totpTick = Date()
@@ -410,6 +454,8 @@ final class AppState: ObservableObject {
     private func stopTOTPTimer() {
         totpTimer?.invalidate()
         totpTimer = nil
+        lockHeartbeatTimer?.invalidate()
+        lockHeartbeatTimer = nil
     }
 
     // MARK: - CRUD with audit + duplicate detection
@@ -475,7 +521,7 @@ final class AppState: ObservableObject {
             #if DEBUG
             if let error = self.saveFailureForTesting { throw error }
             #endif
-            try store.upsert(item: item, secret: secret)
+            try store.upsert(item: item, secret: secret, preserveFavorite: false)
             return store.payload
         } onSuccess: { payload in
             if let payload { self.vault = payload }
@@ -794,12 +840,12 @@ final class AppState: ObservableObject {
     // MARK: - Touch ID
 
     func attemptBiometricUnlock(account: String) async {
-        guard vault.settings.touchIDEnabled, BiometricAuth.isAvailable() else { return }
-        // First try to auto-unlock the regular way
-        if !needsSetup, !isUnlocked, unlockAutomatically {
-            // attemptAutomaticUnlock handles its own async
-        }
-        // Try biometric
+        // The vault is still locked here, so `vault.settings.touchIDEnabled`
+        // is the empty default (false). The durable opt-in is the presence of
+        // the biometric-protected keychain entry itself: if Touch ID was
+        // enabled, `readBiometricSecret` prompts; if it was disabled, the
+        // entry was deleted and this returns nil without prompting.
+        guard BiometricAuth.isAvailable() else { return }
         guard let password = await BiometricAuth.readBiometricSecret(account: account) else { return }
         await MainActor.run {
             self.unlock(masterPassword: password)
@@ -845,13 +891,22 @@ final class AppState: ObservableObject {
             do {
                 let results = try await breachService.check(items: items)
                 self.breachResults = results
-                var settings = self.vault.settings
-                settings.lastBreachCheck = Date()
-                self.updateSettingsRaw(settings)
                 let breached = results.values.filter { if case .breached = $0 { return true }; return false }.count
-                self.statusMessage = breached > 0
-                    ? "\(breached) password(s) found in breaches."
-                    : "No passwords found in known breaches."
+                let unknown = results.values.filter { if case .unknown = $0 { return true }; return false }.count
+                // Only record a completed check when nothing was left unknown.
+                if unknown == 0 {
+                    var settings = self.vault.settings
+                    settings.lastBreachCheck = Date()
+                    self.updateSettingsRaw(settings)
+                }
+                if breached > 0 {
+                    self.statusMessage = "\(breached) password(s) found in breaches."
+                        + (unknown > 0 ? " \(unknown) could not be checked." : "")
+                } else if unknown > 0 {
+                    self.statusMessage = "No breaches found for checked passwords. \(unknown) could not be checked."
+                } else {
+                    self.statusMessage = "No passwords found in known breaches."
+                }
             } catch {
                 self.errorMessage = "Breach check failed: \(friendly(error))"
             }

@@ -5,7 +5,7 @@
 //! user confirmation rather than silently overwritten.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Stale threshold in seconds (Swift: 30 min).
 pub const STALE_AFTER_SECONDS: i64 = 1800;
@@ -75,9 +75,34 @@ fn process_alive(pid: i32) -> bool {
 
 #[cfg(windows)]
 fn process_alive(pid: i32) -> bool {
-    // Best-effort on Windows: not silently claiming liveness avoids
-    // blocking a real user behind a ghost lock.
-    false
+    // A Windows lock file is only usable if its owner can still be observed.
+    // Best-effort: when the process API cannot be queried we err on the side
+    // of a live process instead of silently treating a running instance as a
+    // crashed one (which would allow concurrent writers).
+    if pid <= 0 {
+        return false;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+        fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: isize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle == 0 {
+            // Access denied or the process really is gone; treat as gone only
+            // when the process id cannot be opened at all.
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
 }
 
 pub fn process_alive_public(pid: i32) -> bool {
@@ -126,11 +151,19 @@ fn write(path: &Path) -> Result<(), LockError> {
     atomic_write(path, content.as_bytes()).map_err(|e| LockError::Io(e.to_string()))
 }
 
-/// Acquire the lock: refuses when a live writer holds it; reports stale
+/// Acquire the lock: refuses when another live writer holds it; reports stale
 /// locks for confirmation instead of silently overwriting.
+///
+/// A lock written by this same process is our own and is refreshed rather than
+/// treated as a conflict. Without this, every command that acquires the lock
+/// (create, unlock, recovery) would reject a session this process already owns.
 pub fn acquire(path: &Path) -> Result<(), LockError> {
     match inspect(path)? {
         LockState::Free => {}
+        LockState::InUse { pid } if pid as u32 == std::process::id() => {
+            // Re-acquiring our own lock: just refresh the heartbeat.
+            return write(path);
+        }
         LockState::InUse { .. } => return Err(LockError::VaultInUse),
         LockState::Stale { .. } => return Err(LockError::StaleLockFile),
     }
@@ -158,14 +191,58 @@ pub fn heartbeat(path: &Path) -> Result<(), LockError> {
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut tmp = path.to_path_buf();
-    tmp.set_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut last_error: Option<std::io::Error> = None;
+
+    for _ in 0..128 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Never use `set_extension("tmp")`: it replaces the extension, so
+        // keyman.vault and keyman.lock would both write through keyman.tmp.
+        let tmp = temporary_path(path, seq);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let result = (|| {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&tmp, path)
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    fs::rename(&tmp, path)
+
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary file",
+        )
+    }))
+}
+
+/// Test-visible helper: two sibling files with the same stem must never map to
+/// the same temporary path.
+fn temporary_path(path: &Path, seq: u64) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("keyman");
+    parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()))
 }
 
 #[cfg(test)]
@@ -186,11 +263,22 @@ mod tests {
         let lock = dir.join("keyman.lock");
         acquire(&lock).unwrap();
         assert!(matches!(inspect(&lock).unwrap(), LockState::InUse { .. }));
-        // Second live writer is refused.
-        assert!(matches!(acquire(&lock), Err(LockError::VaultInUse)));
+        // Re-acquiring our own lock refreshes it instead of self-conflicting.
+        acquire(&lock).unwrap();
         release(&lock);
         assert!(matches!(inspect(&lock).unwrap(), LockState::Free));
         acquire(&lock).unwrap();
+    }
+
+    /// A second writer is refused only when the lock belongs to *another*
+    /// live process. Unix-only because it needs a real foreign PID.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_live_writer_is_refused() {
+        let dir = tmp("foreign");
+        let lock = dir.join("keyman.lock");
+        fs::write(&lock, format!("pid={}\ntimestamp={}\n", other_live_pid(), iso_now())).unwrap();
+        assert!(matches!(acquire(&lock), Err(LockError::VaultInUse)));
     }
 
     #[test]
@@ -227,7 +315,30 @@ mod tests {
         // Our own PID is definitely alive.
         fs::write(&lock, format!("pid={}\ntimestamp={}\n", std::process::id(), iso_now())).unwrap();
         assert!(matches!(inspect(&lock).unwrap(), LockState::InUse { pid } if pid as u32 == std::process::id()));
-        assert!(matches!(acquire(&lock), Err(LockError::VaultInUse)));
+    }
+
+    #[test]
+    fn own_lock_is_refreshed_not_a_conflict() {
+        let dir = tmp("ownlock");
+        let lock = dir.join("keyman.lock");
+        fs::write(&lock, format!("pid={}\ntimestamp={}\n", std::process::id(), iso_now())).unwrap();
+        assert!(
+            acquire(&lock).is_ok(),
+            "this process must be able to re-acquire its own lock"
+        );
+        assert!(matches!(inspect(&lock).unwrap(), LockState::InUse { .. }));
+    }
+
+    /// A live PID that is definitely not this process. Unix-only helper for the
+    /// "another writer holds the lock" assertions.
+    #[cfg(unix)]
+    fn other_live_pid() -> i32 {
+        use std::os::unix::process::parent_id;
+        let candidate = parent_id() as i32;
+        if candidate > 0 && candidate as u32 != std::process::id() && process_alive(candidate) {
+            return candidate;
+        }
+        1
     }
 
     #[test]
@@ -236,5 +347,24 @@ mod tests {
         let lock = dir.join("keyman.lock");
         fs::write(&lock, "garbage\n").unwrap();
         assert!(matches!(inspect(&lock).unwrap(), LockState::Stale { .. }));
+    }
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_files_with_the_same_stem_get_distinct_temp_paths() {
+        let dir = Path::new("/tmp/keyman-atomic");
+        let vault = temporary_path(&dir.join("keyman.vault"), 7);
+        let lock = temporary_path(&dir.join("keyman.lock"), 7);
+        let recovery = temporary_path(&dir.join("keyman.recovery"), 7);
+
+        assert_ne!(vault, lock);
+        assert_ne!(vault, recovery);
+        assert_ne!(lock, recovery);
+        assert!(vault.file_name().unwrap().to_string_lossy().starts_with(".keyman.vault."));
+        assert!(lock.file_name().unwrap().to_string_lossy().starts_with(".keyman.lock."));
     }
 }

@@ -81,6 +81,16 @@
       ? "Enter a full URL starting with http:// or https://"
       : null
   );
+  const baseUrlInsecure = $derived.by(() => {
+    const trimmed = baseUrl.trim();
+    if (!/^http:\/\//i.test(trimmed)) return false;
+    try {
+      const host = new URL(trimmed).hostname.toLowerCase();
+      return !(host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]");
+    } catch {
+      return false;
+    }
+  });
 
   // Dirty tracking: any field change relative to the loaded values.
   function snapshot() {
@@ -186,7 +196,12 @@
         isFavorite,
       };
       const outcome = await saveCredentialEditor(draft, resolution);
-      if ("duplicate" in outcome && outcome.duplicate) {
+      if (
+        outcome &&
+        typeof outcome === "object" &&
+        "duplicate" in outcome &&
+        outcome.duplicate
+      ) {
         // Swift parity: Merge / Add as new / Cancel — one themed dialog.
         const choice = await confirmDialog({
           title: "Duplicate credential",
@@ -285,6 +300,12 @@
         <p class="field-error" id="editor-baseurl-error" role="alert" data-testid="editor-baseurl-error">
           <Icon name="alert" size={14} />
           {baseUrlError}
+        </p>
+      {/if}
+      {#if baseUrlInsecure}
+        <p class="hint" role="status" data-testid="editor-insecure-url">
+          This base URL uses plaintext HTTP. Remote API keys can be intercepted; use HTTPS or a
+          local address (localhost / 127.0.0.1).
         </p>
       {/if}
       {#if !isApiKey}
