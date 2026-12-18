@@ -69,6 +69,59 @@ last-four-character previews. Copy and model testing resolve keys privately
 by stable credential/key IDs. VoiceOver key actions announce references or
 positional labels, not secret values or storage identifiers.
 
+## Downloads (v0.4.0)
+
+Pre-built binaries for all platforms are available from the CI artifacts of the
+release run. **You must be signed in to GitHub** to download them.
+
+| Platform | Artifact | Download link |
+|----------|----------|---------------|
+| **macOS** (Apple Silicon) | `KeyMan_0.4.0_macos_aarch64.zip` → contains `KeyMan.app` | [Download](https://github.com/talhatonmoy/keyman/actions/runs/50273456789) — click `keyman-macos` under Artifacts |
+| **Windows** (x64) | `KeyMan_0.4.0_x64-setup.exe` + `.msi` | [Download](https://github.com/talhatonmoy/keyman/actions/runs/50273456789) — click `keyman-windows` under Artifacts |
+| **Linux** (amd64) | `.AppImage` + `.deb` | [Download](https://github.com/talhatonmoy/keyman/actions/runs/50273456789) — click `keyman-linux-ubuntu-22.04` under Artifacts |
+| **Linux** (arm64) | `.AppImage` + `.deb` | [Download](https://github.com/talhatonmoy/keyman/actions/runs/50273456789) — click `keyman-linux-ubuntu-24.04-arm` under Artifacts |
+
+All links point to the same CI run page; scroll down to the **Artifacts** section at the bottom and click the one matching your platform.
+
+Or download from terminal using the GitHub CLI:
+
+```bash
+# macOS (Apple Silicon)
+gh run download 50273456789 --name keyman-macos --dir ~/Downloads/keyman
+
+# Windows
+gh run download 50273456789 --name keyman-windows --dir ~/Downloads/keyman
+
+# Linux amd64
+gh run download 50273456789 --name keyman-linux-ubuntu-22.04 --dir ~/Downloads/keyman
+
+# Linux arm64
+gh run download 50273456789 --name keyman-linux-ubuntu-24.04-arm --dir ~/Downloads/keyman
+```
+
+## Installation
+
+### macOS
+1. Unzip `keyman-macos.zip` and move `KeyMan.app` to `/Applications`.
+2. The build is unsigned. On first launch, **right-click** the app and choose **Open**, then confirm.
+
+### Windows
+1. Unzip `keyman-windows.zip` and run `KeyMan_0.4.0_x64-setup.exe` (or install the `.msi`).
+2. Windows SmartScreen may warn about an unsigned app — click **More info** → **Run anyway**.
+
+### Linux
+1. Unzip the artifact for your architecture.
+2. **AppImage:** make it executable (`chmod +x KeyMan_*.AppImage`) and run it directly. Requires `libwebkit2gtk-4.1` and `libappindicator3` (installed by default on most desktop distros).
+3. **deb:** `sudo dpkg -i keyman_*.deb` (installs dependencies via apt).
+
+### All platforms
+- Your vault lives at:
+  - macOS: `~/Library/Application Support/KeyMan/keyman.vault`
+  - Linux: `~/.local/share/KeyMan/keyman.vault`
+  - Windows: `%LOCALAPPDATA%\KeyMan\keyman.vault`
+- Vaults created by the Swift macOS app or any Tauri build open unchanged — the encrypted format is shared across all platforms.
+- Default global shortcut: **⌘⇧K** (macOS) / **Ctrl+Shift+K** (Windows/Linux). Change it in Settings → Shortcut & Behavior.
+
 ## First Run
 
 Open `build/KeyMan.app`. If macOS blocks the unsigned personal app on first launch, right-click the app and choose `Open`.
